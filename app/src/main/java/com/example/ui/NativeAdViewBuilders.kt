@@ -22,14 +22,19 @@ import com.google.android.gms.ads.nativead.NativeAd
 import com.google.android.gms.ads.nativead.NativeAdView
 
 internal fun createAlbumNativeAdView(context: Context): NativeAdView {
-    val nativeAdView = NativeAdView(context)
+    val nativeAdView = NativeAdView(context).apply {
+        layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+    }
     val density = context.resources.displayMetrics.density
 
     val rootLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        layoutParams = ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
+        layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
         )
     }
 
@@ -53,6 +58,7 @@ internal fun createAlbumNativeAdView(context: Context): NativeAdView {
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
         )
+        setImageScaleType(ImageView.ScaleType.CENTER_CROP)
     }
 
     val fallbackImageView = ImageView(context).apply {
@@ -70,12 +76,20 @@ internal fun createAlbumNativeAdView(context: Context): NativeAdView {
     val paddingPx = (12 * density).toInt()
     val detailsLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
         setPadding(paddingPx, paddingPx, paddingPx, paddingPx)
     }
 
     val topRow = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
     }
 
     val adBadge = TextView(context).apply {
@@ -171,10 +185,12 @@ internal fun bindAlbumNativeAdView(nativeAdView: NativeAdView, nativeAd: NativeA
     val mediaView = nativeAdView.mediaView
     val fallbackImageView = nativeAdView.imageView as? ImageView
     val mediaContent = nativeAd.mediaContent
+    val hasVisualMedia = (mediaContent?.hasVideoContent() == true) ||
+        (mediaContent?.mainImage != null) ||
+        nativeAd.images.isNotEmpty()
     val fallbackDrawable = nativeAd.images.firstOrNull()?.drawable ?: nativeAd.icon?.drawable
 
-    if (mediaContent != null) {
-        mediaView?.mediaContent = mediaContent
+    if (hasVisualMedia && mediaContent != null) {
         mediaView?.visibility = View.VISIBLE
         fallbackImageView?.setImageDrawable(null)
         fallbackImageView?.visibility = View.GONE
@@ -189,10 +205,21 @@ internal fun bindAlbumNativeAdView(nativeAdView: NativeAdView, nativeAd: NativeA
     }
 
     nativeAdView.setNativeAd(nativeAd)
+    nativeAdView.post {
+        if (nativeAdView.isAttachedToWindow) {
+            nativeAdView.requestLayout()
+            nativeAdView.invalidate()
+        }
+    }
 }
 
 internal fun createArtistNativeAdView(context: Context): NativeAdView {
-    val nativeAdView = NativeAdView(context)
+    val nativeAdView = NativeAdView(context).apply {
+        layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+    }
     val density = context.resources.displayMetrics.density
     val paddingPx = (16 * density).toInt()
 
@@ -200,9 +227,9 @@ internal fun createArtistNativeAdView(context: Context): NativeAdView {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
         setPadding(paddingPx, paddingPx, paddingPx, paddingPx)
-        layoutParams = ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
+        layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
         )
     }
 
@@ -301,10 +328,21 @@ internal fun bindArtistNativeAdView(nativeAdView: NativeAdView, nativeAd: Native
     }
 
     nativeAdView.setNativeAd(nativeAd)
+    nativeAdView.post {
+        if (nativeAdView.isAttachedToWindow) {
+            nativeAdView.requestLayout()
+            nativeAdView.invalidate()
+        }
+    }
 }
 
 internal fun createSongNativeAdView(context: Context): NativeAdView {
-    val nativeAdView = NativeAdView(context)
+    val nativeAdView = NativeAdView(context).apply {
+        layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+    }
     val density = context.resources.displayMetrics.density
 
     val rootLayout = LinearLayout(context).apply {
@@ -313,9 +351,9 @@ internal fun createSongNativeAdView(context: Context): NativeAdView {
         val padH = (16 * density).toInt()
         val padV = (10 * density).toInt()
         setPadding(padH, padV, padH, padV)
-        layoutParams = ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
+        layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
         )
     }
 
@@ -457,4 +495,10 @@ internal fun bindSongNativeAdView(nativeAdView: NativeAdView, nativeAd: NativeAd
     }
 
     nativeAdView.setNativeAd(nativeAd)
+    nativeAdView.post {
+        if (nativeAdView.isAttachedToWindow) {
+            nativeAdView.requestLayout()
+            nativeAdView.invalidate()
+        }
+    }
 }

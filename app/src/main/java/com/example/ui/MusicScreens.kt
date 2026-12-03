@@ -2117,7 +2117,10 @@ fun CategorySongsDetailView(
                                         SongNativeAdRow(adEntry = slot.entry)
                                     }
                                 } else {
-                                    SongNativeAdRow(adEntry = null)
+                                    SongNativeAdRow(
+                                        adEntry = null,
+                                        modifier = slot.visibilityModifier
+                                    )
                                 }
                             }
                         }
@@ -2546,6 +2549,14 @@ fun PlaylistsScreen(
     val context = LocalContext.current
     val strings = LocalAppStrings.current
 
+    rememberNativeAdScreenDemand(
+        screenKey = "playlists_bottom",
+        itemCount = 1,
+        adUnitId = NATIVE_AD_UNIT_5,
+        cadence = 1,
+        maxSlots = 1
+    )
+
     ProvideScrollAdViewport { viewportModifier ->
         LazyColumn(
             modifier = Modifier
@@ -2713,7 +2724,10 @@ fun PlaylistsScreen(
         }
 
         item(key = "playlists_bottom_native_ad") {
-            PlaylistNativeAdCard(adUnitId = NATIVE_AD_UNIT_5)
+            PlaylistNativeAdCard(
+                adUnitId = NATIVE_AD_UNIT_5,
+                registerDemand = false
+            )
         }
     }
     }

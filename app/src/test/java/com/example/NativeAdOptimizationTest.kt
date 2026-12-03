@@ -735,4 +735,35 @@ class NativeAdOptimizationTest {
         assertEquals(50.0, unit.showRatePercent, 0.01)
         assertEquals(100.0, unit.localDisplayableShowRatePercent, 0.01)
     }
+
+    @Test
+    fun `14 - app id is co musicplay ap, default retry config recovers quickly, and NativeAdViewBuilders set valid layout params`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        assertEquals("co.musicplay.ap", BuildConfig.APPLICATION_ID)
+        assertEquals("co.musicplay.ap", context.packageName)
+
+        val defaultConfig = NativeAdCacheConfig()
+        assertEquals(3_000L, defaultConfig.transientBaseRetryDelayMs)
+        assertEquals(8_000L, defaultConfig.noFillBaseRetryDelayMs)
+        assertEquals(90_000L, defaultConfig.maxRetryDelayMs)
+        assertEquals(90_000L, defaultConfig.retryCooldownResetMs)
+
+        val albumView = com.example.ui.createAlbumNativeAdView(context)
+        assertNotNull(albumView.layoutParams)
+        assertEquals(android.view.ViewGroup.LayoutParams.MATCH_PARENT, albumView.layoutParams.width)
+        assertEquals(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, albumView.layoutParams.height)
+        val headline = albumView.headlineView!!
+        val topRow = headline.parent as android.view.View
+        val detailsLayout = topRow.parent as android.view.View
+        assertEquals(android.view.ViewGroup.LayoutParams.MATCH_PARENT, topRow.layoutParams.width)
+        assertEquals(android.view.ViewGroup.LayoutParams.MATCH_PARENT, detailsLayout.layoutParams.width)
+
+        val artistView = com.example.ui.createArtistNativeAdView(context)
+        assertEquals(android.view.ViewGroup.LayoutParams.MATCH_PARENT, artistView.layoutParams.width)
+        assertEquals(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, artistView.layoutParams.height)
+
+        val songView = com.example.ui.createSongNativeAdView(context)
+        assertEquals(android.view.ViewGroup.LayoutParams.MATCH_PARENT, songView.layoutParams.width)
+        assertEquals(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, songView.layoutParams.height)
+    }
 }

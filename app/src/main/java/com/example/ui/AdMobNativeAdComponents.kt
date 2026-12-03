@@ -32,6 +32,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -58,11 +59,13 @@ import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.FullScreenContentCallback
 import com.google.android.gms.ads.LoadAdError
 import com.google.android.gms.ads.MobileAds
+import com.google.android.gms.ads.VideoOptions
 import com.google.android.gms.ads.nativead.NativeAd
 import com.google.android.gms.ads.nativead.NativeAdOptions
 import com.google.android.gms.ads.nativead.NativeAdView
 import com.google.android.gms.ads.rewarded.RewardedAd
 import com.google.android.gms.ads.rewarded.RewardedAdLoadCallback
+import java.lang.ref.WeakReference
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -180,6 +183,9 @@ object AppNativeAdsManager {
     @Volatile
     private var appContext: Context? = null
 
+    @Volatile
+    private var currentActivityRef: WeakReference<Activity>? = null
+
     private val scheduler = object : NativeAdScheduler {
         override fun postDelayed(delayMs: Long, runnable: Runnable) {
             mainHandler.postDelayed(runnable, delayMs)
@@ -207,39 +213,51 @@ object AppNativeAdsManager {
         }
 
         override fun loadSingleNativeAd(adUnitId: String, callbacks: AdRequestCallbacks) {
-            val ctx = appContext ?: return
-            val adLoader = AdLoader.Builder(ctx, adUnitId)
-                .forNativeAd { nativeAd ->
-                    callbacks.onAdLoaded(SdkNativeAdHandle(nativeAd))
-                }
-                .withAdListener(object : AdListener() {
-                    override fun onAdFailedToLoad(loadAdError: LoadAdError) {
-                        callbacks.onAdFailed(
-                            AdLoadErrorInfo(
-                                code = loadAdError.code,
-                                domain = loadAdError.domain,
-                                message = loadAdError.message
+            scheduler.runOnMainThread(Runnable {
+                val loadContext = currentActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+                    ?: appContext
+                    ?: return@Runnable
+                val videoOptions = VideoOptions.Builder()
+                    .setStartMuted(true)
+                    .build()
+                val adLoader = AdLoader.Builder(loadContext, adUnitId)
+                    .forNativeAd { nativeAd ->
+                        callbacks.onAdLoaded(SdkNativeAdHandle(nativeAd))
+                    }
+                    .withAdListener(object : AdListener() {
+                        override fun onAdFailedToLoad(loadAdError: LoadAdError) {
+                            Log.w(
+                                "AdMobNative",
+                                "Failed to load native ad ($adUnitId): code=${loadAdError.code}, msg=${loadAdError.message}"
                             )
-                        )
-                    }
+                            callbacks.onAdFailed(
+                                AdLoadErrorInfo(
+                                    code = loadAdError.code,
+                                    domain = loadAdError.domain,
+                                    message = loadAdError.message
+                                )
+                            )
+                        }
 
-                    override fun onAdImpression() {
-                        callbacks.onAdImpression()
-                    }
+                        override fun onAdImpression() {
+                            callbacks.onAdImpression()
+                        }
 
-                    override fun onAdClicked() {
-                        callbacks.onAdClicked()
-                    }
-                })
-                .withNativeAdOptions(
-                    NativeAdOptions.Builder()
-                        .setAdChoicesPlacement(NativeAdOptions.ADCHOICES_TOP_RIGHT)
-                        .setReturnUrlsForImageAssets(false)
-                        .build()
-                )
-                .build()
+                        override fun onAdClicked() {
+                            callbacks.onAdClicked()
+                        }
+                    })
+                    .withNativeAdOptions(
+                        NativeAdOptions.Builder()
+                            .setAdChoicesPlacement(NativeAdOptions.ADCHOICES_TOP_RIGHT)
+                            .setReturnUrlsForImageAssets(false)
+                            .setVideoOptions(videoOptions)
+                            .build()
+                    )
+                    .build()
 
-            adLoader.loadAd(AdRequest.Builder().build())
+                adLoader.loadAd(AdRequest.Builder().build())
+            })
         }
 
         override fun isNetworkAvailable(): Boolean {
@@ -270,6 +288,11 @@ object AppNativeAdsManager {
     )
 
     fun initializeMobileAds(context: Context, onInitialized: () -> Unit = {}) {
+        context.findActivity()?.let { activity ->
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                currentActivityRef = WeakReference(activity)
+            }
+        }
         val app = context.applicationContext
         appContext = app
         registerLifecycleAndNetworkObservers(app)
@@ -284,6 +307,7 @@ object AppNativeAdsManager {
             private var startedCount = 0
 
             override fun onActivityStarted(activity: Activity) {
+                currentActivityRef = WeakReference(activity)
                 val wasBackground = startedCount == 0
                 startedCount++
                 if (wasBackground) {
@@ -300,11 +324,19 @@ object AppNativeAdsManager {
                 }
             }
 
-            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
-            override fun onActivityResumed(activity: Activity) {}
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+                currentActivityRef = WeakReference(activity)
+            }
+            override fun onActivityResumed(activity: Activity) {
+                currentActivityRef = WeakReference(activity)
+            }
             override fun onActivityPaused(activity: Activity) {}
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
-            override fun onActivityDestroyed(activity: Activity) {}
+            override fun onActivityDestroyed(activity: Activity) {
+                if (currentActivityRef?.get() === activity) {
+                    currentActivityRef = null
+                }
+            }
         })
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -450,12 +482,15 @@ fun ProvideScrollAdViewport(
     content: @Composable (viewportModifier: Modifier) -> Unit
 ) {
     val viewportCoords = remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val viewportModifier = remember {
+        Modifier.onGloballyPositioned { viewportCoords.value = it }
+    }
     val occluded = LocalIsAdOccludedByOverlay.current || isExtraOccluded
     CompositionLocalProvider(
         LocalAdViewportCoordinates provides viewportCoords.value,
         LocalIsAdOccludedByOverlay provides occluded
     ) {
-        content(Modifier.onGloballyPositioned { viewportCoords.value = it })
+        content(viewportModifier)
     }
 }
 
@@ -596,13 +631,16 @@ fun rememberManagedNativeAdSlot(
         }
     }
 
-    val visibilityModifier = if (active != null) {
-        Modifier.onGloballyPositioned { coords ->
-            adCoordsHolder.value = coords
-            visibleFractionHolder.floatValue = computeViewportVisibleFraction(coords, viewportCoords)
+    val latestViewportCoords by rememberUpdatedState(viewportCoords)
+    val visibilityModifier = remember(active?.instanceId, controller, adUnitId, placementKey) {
+        if (active != null) {
+            Modifier.onGloballyPositioned { coords ->
+                adCoordsHolder.value = coords
+                visibleFractionHolder.floatValue = computeViewportVisibleFraction(coords, latestViewportCoords)
+            }
+        } else {
+            Modifier
         }
-    } else {
-        Modifier
     }
 
     return ManagedAdSlotState(entry = active, visibilityModifier = visibilityModifier)
@@ -804,7 +842,7 @@ fun SongNativeAdRow(
     modifier: Modifier = Modifier
 ) {
     if (adEntry == null || adEntry.sdkNativeAd == null || adEntry.isDisposed) {
-        Box(modifier = modifier.fillMaxWidth().height(0.dp))
+        Box(modifier = modifier.fillMaxWidth().height(1.dp))
         return
     }
     Column(modifier = modifier.fillMaxWidth()) {
@@ -824,15 +862,18 @@ fun SongNativeAdRow(
 fun PlaylistNativeAdCard(
     modifier: Modifier = Modifier,
     adUnitId: String = NATIVE_AD_UNIT_5,
-    screenKey: String = "playlists_bottom"
+    screenKey: String = "playlists_bottom",
+    registerDemand: Boolean = true
 ) {
-    rememberNativeAdScreenDemand(
-        screenKey = screenKey,
-        itemCount = 1,
-        adUnitId = adUnitId,
-        cadence = 1,
-        maxSlots = 1
-    )
+    if (registerDemand) {
+        rememberNativeAdScreenDemand(
+            screenKey = screenKey,
+            itemCount = 1,
+            adUnitId = adUnitId,
+            cadence = 1,
+            maxSlots = 1
+        )
+    }
     val slot = rememberManagedNativeAdSlot(
         screenKey = screenKey,
         adUnitId = adUnitId,
@@ -841,7 +882,7 @@ fun PlaylistNativeAdCard(
 
     val entry = slot.entry
     if (entry == null || entry.sdkNativeAd == null || entry.isDisposed) {
-        Box(modifier = modifier.fillMaxWidth().height(0.dp))
+        Box(modifier = modifier.fillMaxWidth().height(1.dp))
         return
     }
 
