@@ -14,8 +14,8 @@ android {
     applicationId = "co.musicplay.ap"
     minSdk = 24
     targetSdk = 36
-    versionCode = 350
-    versionName = "3.50"
+    versionCode = 351
+    versionName = "3.51"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

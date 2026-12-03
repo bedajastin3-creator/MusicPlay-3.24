@@ -39,6 +39,7 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.ads.AdLoadErrorInfo
@@ -78,6 +79,7 @@ const val NATIVE_AD_UNIT_2 = "ca-app-pub-8155064094205693/8340601899" // Albums 
 const val NATIVE_AD_UNIT_3 = "ca-app-pub-8155064094205693/6655363017" // Artists Grid
 const val NATIVE_AD_UNIT_4 = "ca-app-pub-8155064094205693/3417071560" // Active Queue & Category/Folder Songs
 const val NATIVE_AD_UNIT_5 = "ca-app-pub-8155064094205693/3662368162" // Playlists Bottom Card & Playlist Dialog
+const val NATIVE_AD_UNIT_COVER = "ca-app-pub-8155064094205693/9975551499" // Full Player Rotating Cover Ad
 
 const val ADMOB_NATIVE_AD_UNIT_ID = NATIVE_AD_UNIT_2
 const val ADMOB_SONGS_NATIVE_AD_UNIT_ID = NATIVE_AD_UNIT_1
@@ -733,7 +735,9 @@ private fun ManagedNativeAdAndroidView(
     entry: ManagedAdEntry,
     factory: (Context) -> NativeAdView,
     binder: (NativeAdView, NativeAd) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onUpdateView: (NativeAdView) -> Unit = {},
+    onReleaseView: (NativeAdView) -> Unit = {}
 ) {
     AndroidView(
         factory = factory,
@@ -762,8 +766,10 @@ private fun ManagedNativeAdAndroidView(
                     placementKey = entry.assignedPlacementKey.orEmpty()
                 )
             }
+            onUpdateView(nativeAdView)
         },
         onRelease = { nativeAdView ->
+            onReleaseView(nativeAdView)
             val currentTag = nativeAdView.tag as? Pair<*, *>
             val prevUnit = currentTag?.first as? String ?: entry.adUnitId
             val prevInstance = currentTag?.second as? String ?: entry.instanceId
@@ -898,6 +904,38 @@ fun PlaylistNativeAdCard(
         SongNativeAdRow(
             adEntry = entry,
             modifier = Modifier.padding(vertical = 4.dp)
+        )
+    }
+}
+
+/**
+ * Full-player Cover Native Ad designed as a vinyl music sleeve with a rotating center disc.
+ * Layers cleanly over the track album cover when an ad is loaded without removing the base cover.
+ */
+@Composable
+fun PlayerCoverNativeAd(
+    adEntry: ManagedAdEntry?,
+    isPlaying: Boolean,
+    modifier: Modifier = Modifier
+) {
+    if (adEntry == null || adEntry.sdkNativeAd == null || adEntry.isDisposed) {
+        Box(modifier = modifier)
+        return
+    }
+    Box(
+        modifier = modifier.testTag("player_cover_native_ad")
+    ) {
+        ManagedNativeAdAndroidView(
+            entry = adEntry,
+            factory = ::createCoverNativeAdView,
+            binder = ::bindCoverNativeAdView,
+            onUpdateView = { nativeAdView ->
+                updateCoverDiscRotation(nativeAdView, isPlaying)
+            },
+            onReleaseView = { nativeAdView ->
+                stopCoverDiscRotation(nativeAdView)
+            },
+            modifier = Modifier.matchParentSize()
         )
     }
 }

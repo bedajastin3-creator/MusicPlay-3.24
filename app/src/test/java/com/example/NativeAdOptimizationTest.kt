@@ -766,4 +766,42 @@ class NativeAdOptimizationTest {
         assertEquals(android.view.ViewGroup.LayoutParams.MATCH_PARENT, songView.layoutParams.width)
         assertEquals(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, songView.layoutParams.height)
     }
+
+    @Test
+    fun `15 - full player rotating cover ad unit ID, vinyl cover layout, and rotation toggle work properly`() {
+        assertEquals("ca-app-pub-8155064094205693/9975551499", com.example.ui.NATIVE_AD_UNIT_COVER)
+
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val coverView = com.example.ui.createCoverNativeAdView(context)
+        assertEquals(android.view.ViewGroup.LayoutParams.MATCH_PARENT, coverView.layoutParams.width)
+        assertEquals(android.view.ViewGroup.LayoutParams.MATCH_PARENT, coverView.layoutParams.height)
+        assertNotNull(coverView.mediaView)
+        assertNotNull(coverView.headlineView)
+        assertNotNull(coverView.bodyView)
+        assertNotNull(coverView.callToActionView)
+        assertNotNull(coverView.imageView)
+
+        val discView = coverView.findViewWithTag<android.view.View>(com.example.ui.COVER_DISC_VIEW_TAG)
+        assertNotNull("Expected rotatable vinyl disc inside cover NativeAdView", discView)
+
+        // Toggle rotation on playing -> paused -> stop cleanly without errors
+        com.example.ui.updateCoverDiscRotation(coverView, isPlaying = true)
+        com.example.ui.updateCoverDiscRotation(coverView, isPlaying = false)
+        com.example.ui.stopCoverDiscRotation(coverView)
+        assertEquals(0f, discView.rotation, 0.01f)
+
+        // Demand-driven controller isolates full_player_cover from other 5 native units
+        val (controller, loader, _) = createHarness()
+        controller.initializeSdkOnce()
+        loader.completeInit()
+
+        controller.registerScreenDemand("full_player_cover", com.example.ui.NATIVE_AD_UNIT_COVER, eligibleSlotCount = 1)
+        assertEquals(1, loader.requestsByUnit[com.example.ui.NATIVE_AD_UNIT_COVER]?.size ?: 0)
+        assertEquals(0, loader.requestsByUnit[NATIVE_AD_UNIT_1]?.size ?: 0)
+
+        loader.completeLatestLoad(com.example.ui.NATIVE_AD_UNIT_COVER)
+        val slot = controller.acquireAdForSlot(com.example.ui.NATIVE_AD_UNIT_COVER, "full_player_cover:ad_0")
+        assertNotNull(slot)
+        assertEquals(com.example.ui.NATIVE_AD_UNIT_COVER, slot!!.adUnitId)
+    }
 }

@@ -2787,19 +2787,30 @@ fun FullPlayerSheet(
         label = "rotation"
     )
 
+    // Register demand for the rotating player cover ad (ca-app-pub-8155064094205693/9975551499)
+    rememberNativeAdScreenDemand(
+        screenKey = "full_player_cover",
+        itemCount = 1,
+        adUnitId = NATIVE_AD_UNIT_COVER,
+        cadence = 1,
+        maxSlots = 1
+    )
+
     Dialog(onDismissRequest = onDismiss) {
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = SpaceDarkBg
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Top
-            ) {
+            ProvideScrollAdViewport { viewportModifier ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(viewportModifier)
+                        .verticalScroll(rememberScrollState())
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Top
+                ) {
                 // Top controls bar
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -2859,6 +2870,19 @@ fun FullPlayerSheet(
                                 .padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }
+
+                    val coverAdSlot = rememberManagedNativeAdSlot(
+                        screenKey = "full_player_cover",
+                        adUnitId = NATIVE_AD_UNIT_COVER,
+                        adIndex = 0
+                    )
+                    PlayerCoverNativeAd(
+                        adEntry = coverAdSlot.entry,
+                        isPlaying = isPlaying,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(coverAdSlot.visibilityModifier)
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(20.dp))
@@ -3511,6 +3535,7 @@ fun FullPlayerSheet(
                         }
                     }
                 }
+            }
             }
         }
     }
