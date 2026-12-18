@@ -113,9 +113,20 @@ class MusicPlaybackManager {
     private val crossfadeLock = Any()
 
     // Crossfade runtime tracking
+    @Volatile
     private var crossfadeStartTimeMs = 0L
+    @Volatile
     private var crossfadeTotalDurationMs = 0L
+    @Volatile
     private var crossfadePausedAtMs = 0L
+    @Volatile
+    private var isPrimaryPrepared = false
+    @Volatile
+    private var isIncomingPrepared = false
+    @Volatile
+    private var crossfadeOutStartGain = 1.0f
+    private var pendingIncomingIndex: Int? = null
+    private var pendingIncomingQueue: List<MusicTrack>? = null
 
     // Synthetic audio transition states
     private var synthIncomingTrack: MusicTrack? = null
@@ -373,9 +384,14 @@ class MusicPlaybackManager {
                                     }
 
                                     if (remMs <= effectiveCfMs) {
-                                        val nextTrack = getNextTrack()
-                                        if (nextTrack != null) {
-                                            triggerDjCrossfade(effectiveCfMs, nextTrack)
+                                        val nextIdx = getNextTrackIndex()
+                                        val list = _activeQueueList.value
+                                        if (nextIdx in list.indices) {
+                                            triggerDjCrossfade(
+                                                durationMs = effectiveCfMs,
+                                                nextTrack = list[nextIdx],
+                                                targetIndex = nextIdx
+                                            )
                                         }
                                     }
                                 }
@@ -392,21 +408,33 @@ class MusicPlaybackManager {
     private fun handleActiveCrossfadeTick() {
         synchronized(crossfadeLock) {
             if (!_isCrossfading.value) return
-            val now = System.currentTimeMillis()
-            val elapsed = (now - crossfadeStartTimeMs).coerceAtLeast(0L)
-            val duration = crossfadeTotalDurationMs.coerceAtLeast(1000L)
-            val t = (elapsed.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
-            _crossfadeProgress.value = t
-
-            val gains = calculateCrossfadeGains(t, _djCurveType.value)
             val bal = _balance.value
             val balLeft = if (bal > 0) 1.0f - bal else 1.0f
             val balRight = if (bal < 0) 1.0f + bal else 1.0f
 
+            if (!isIncomingPrepared) {
+                crossfadeStartTimeMs = System.currentTimeMillis()
+                mediaPlayer?.let { outMp ->
+                    try {
+                        outMp.setVolume(crossfadeOutStartGain * balLeft, crossfadeOutStartGain * balRight)
+                    } catch (_: Exception) {}
+                }
+                return
+            }
+
+            val now = System.currentTimeMillis()
+            val elapsed = (now - crossfadeStartTimeMs).coerceAtLeast(0L)
+            val duration = crossfadeTotalDurationMs.coerceAtLeast(600L)
+            val t = (elapsed.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+            _crossfadeProgress.value = t
+
+            val gains = calculateCrossfadeGains(t, _djCurveType.value)
+            val effectiveOutGain = (gains.outGain * crossfadeOutStartGain).coerceIn(0f, 1f)
+
             // Apply crossfade gains independently without altering master volume
             mediaPlayer?.let { outMp ->
                 try {
-                    outMp.setVolume(gains.outGain * balLeft, gains.outGain * balRight)
+                    outMp.setVolume(effectiveOutGain * balLeft, effectiveOutGain * balRight)
                 } catch (_: Exception) {}
             }
 
@@ -431,6 +459,10 @@ class MusicPlaybackManager {
             }
         }
     }
+
+    internal fun processCrossfadeTickForTest() {
+        handleActiveCrossfadeTick()
+    }
     /**
      * Smoothly triggers speech-aware crossfade when spoken words are identified near track end.
      * Prevents competing transitions and preserves the exact 20-second crossfade curve.
@@ -438,25 +470,165 @@ class MusicPlaybackManager {
     fun triggerSpeechAwareCrossfade() {
         synchronized(crossfadeLock) {
             if (_isCrossfading.value) return
-            val nextTrack = getNextTrack() ?: return
+            val nextIdx = getNextTrackIndex()
+            val list = _activeQueueList.value
+            if (nextIdx !in list.indices) return
+            val nextTrack = list[nextIdx]
             val cfSec = _crossfadeSec.value.coerceIn(5, 25)
             val effectiveCfMs = cfSec * 1000
             Log.d("MusicPlaybackManager", "Speech detected near track end. Initiating smooth speech-aware crossfade.")
-            triggerDjCrossfade(effectiveCfMs, nextTrack)
+            triggerDjCrossfade(effectiveCfMs, nextTrack, targetIndex = nextIdx)
         }
     }
 
-    private fun triggerDjCrossfade(durationMs: Int, nextTrack: MusicTrack) {
+    private fun prepareForRetargetedCrossfade(): Float {
+        val t = _crossfadeProgress.value.coerceIn(0f, 1f)
+        val curGains = calculateCrossfadeGains(t, _djCurveType.value)
+        val curOutGain = if (isIncomingPrepared) {
+            (curGains.outGain * crossfadeOutStartGain).coerceIn(0f, 1f)
+        } else {
+            crossfadeOutStartGain.coerceIn(0f, 1f)
+        }
+        val curInGain = if (isIncomingPrepared) curGains.inGain.coerceIn(0f, 1f) else 0f
+
+        val promotedIncoming = _incomingTrack.value
+        val canPromoteIncoming = t >= 0.45f && promotedIncoming != null && (
+            (incomingMediaPlayer != null && isIncomingPrepared) ||
+                (promotedIncoming.contentUri.isBlank() && synthIncomingTrack != null)
+            )
+
+        val nextStartGain: Float
+        if (canPromoteIncoming) {
+            mediaPlayer?.let { oldMp ->
+                try {
+                    oldMp.setOnCompletionListener(null)
+                    oldMp.setOnErrorListener(null)
+                    if (oldMp.isPlaying) oldMp.stop()
+                    oldMp.release()
+                } catch (_: Exception) {}
+            }
+            val newPrimaryMp = incomingMediaPlayer
+            mediaPlayer = newPrimaryMp
+            incomingMediaPlayer = null
+            isPrimaryPrepared = newPrimaryMp != null || promotedIncoming.contentUri.isBlank()
+            isIncomingPrepared = false
+
+            if (synthIncomingTrack != null && promotedIncoming.contentUri.isBlank()) {
+                synthPhase = synthIncomingPhase
+                synthBeatPosition = synthIncomingBeatPosition
+                synthIncomingTrack = null
+            }
+
+            pendingIncomingQueue?.let { _activeQueueList.value = it }
+            pendingIncomingIndex?.let { idx ->
+                val list = _activeQueueList.value
+                currentIndex = if (list.isNotEmpty()) idx.coerceIn(0, list.size - 1) else 0
+            }
+            _currentTrack.value = promotedIncoming
+            if (newPrimaryMp != null) {
+                try {
+                    if (newPrimaryMp.duration > 0) {
+                        val pos = newPrimaryMp.currentPosition
+                        _playbackProgress.value = (pos.toFloat() / newPrimaryMp.duration.toFloat()).coerceIn(0f, 1f)
+                        _currentPositionSec.value = pos / 1000
+                    }
+                } catch (_: Exception) {}
+            }
+            nextStartGain = curInGain.coerceAtLeast(0.15f)
+        } else {
+            incomingMediaPlayer?.let { inMp ->
+                try {
+                    inMp.setOnPreparedListener(null)
+                    inMp.setOnCompletionListener(null)
+                    inMp.setOnErrorListener(null)
+                    if (inMp.isPlaying) inMp.stop()
+                    inMp.release()
+                } catch (_: Exception) {}
+            }
+            incomingMediaPlayer = null
+            isIncomingPrepared = false
+            synthIncomingTrack = null
+            nextStartGain = curOutGain.coerceAtLeast(0.15f)
+        }
+
+        _isCrossfading.value = false
+        _crossfadeProgress.value = 0f
+        _incomingTrack.value = null
+        pendingIncomingIndex = null
+        pendingIncomingQueue = null
+        return nextStartGain
+    }
+
+    private fun computeEffectiveCrossfadeDurationMs(requestedDurationMs: Int, nextTrack: MusicTrack): Int {
+        var effectiveDurationMs = requestedDurationMs.coerceAtLeast(600)
+
+        val current = _currentTrack.value
+        val outMp = mediaPlayer
+        if (outMp != null && isPrimaryPrepared) {
+            try {
+                val dur = outMp.duration
+                val pos = outMp.currentPosition
+                if (dur > 0 && pos >= 0) {
+                    val rem = (dur - pos).coerceAtLeast(0)
+                    if (rem in 1 until effectiveDurationMs) {
+                        effectiveDurationMs = rem.coerceAtLeast(600)
+                    }
+                }
+            } catch (_: Exception) {}
+        } else if (current != null && current.contentUri.isBlank() && current.durationSec > 0) {
+            val trackDurMs = current.durationSec * 1000
+            val rem = ((1f - _playbackProgress.value.coerceIn(0f, 1f)) * trackDurMs).toInt().coerceAtLeast(0)
+            if (rem in 1 until effectiveDurationMs) {
+                effectiveDurationMs = rem.coerceAtLeast(600)
+            }
+        }
+
+        val inDurMs = nextTrack.durationSec * 1000
+        if (inDurMs > 2000) {
+            val maxInCf = (inDurMs * 0.45).toInt().coerceAtLeast(1000)
+            if (effectiveDurationMs > maxInCf) {
+                effectiveDurationMs = maxInCf
+            }
+        }
+        return effectiveDurationMs.coerceAtLeast(600)
+    }
+
+    private fun triggerDjCrossfade(
+        durationMs: Int,
+        nextTrack: MusicTrack,
+        targetIndex: Int? = null,
+        targetQueue: List<MusicTrack>? = null,
+        allowRetarget: Boolean = false
+    ) {
         synchronized(crossfadeLock) {
-            if (_isCrossfading.value) return
+            var outStartGain = 1.0f
+            if (_isCrossfading.value) {
+                if (!allowRetarget) return
+                val currentIncoming = _incomingTrack.value
+                if (currentIncoming != null &&
+                    currentIncoming.id == nextTrack.id &&
+                    currentIncoming.contentUri == nextTrack.contentUri
+                ) {
+                    // Already crossfading into this exact song; update target queue/index without restarting it
+                    if (targetQueue != null) pendingIncomingQueue = targetQueue
+                    if (targetIndex != null) pendingIncomingIndex = targetIndex
+                    return
+                }
+                outStartGain = prepareForRetargetedCrossfade()
+            }
+
             _isCrossfading.value = true
             // Immediately abort any active DJ effect so there are never competing transitions
             djPerformanceEngine?.cancelCurrentPerformance(
                 equalizerFx, presetReverbFx, _eqGains.value, _reverbPreset.value, mediaPlayer, _pitch.value
             ) { duck -> applyDuckedVolume(duck) }
+
+            pendingIncomingIndex = targetIndex
+            pendingIncomingQueue = targetQueue
+            crossfadeOutStartGain = outStartGain
             _incomingTrack.value = nextTrack
             _crossfadeProgress.value = 0f
-            crossfadeTotalDurationMs = durationMs.toLong()
+            crossfadeTotalDurationMs = computeEffectiveCrossfadeDurationMs(durationMs, nextTrack).toLong()
             crossfadeStartTimeMs = System.currentTimeMillis()
             crossfadePausedAtMs = 0L
 
@@ -476,29 +648,71 @@ class MusicPlaybackManager {
 
                     val preloaded = preloadedMediaPlayer
                     if (preloaded != null && preloadedTrackUri == nextTrack.contentUri) {
-                        incomingMediaPlayer = preloaded
                         preloadedMediaPlayer = null
                         preloadedTrackUri = null
+                        preloaded.setOnPreparedListener(null)
+                        incomingMediaPlayer = preloaded
+                        isIncomingPrepared = true
+                        crossfadeStartTimeMs = System.currentTimeMillis()
+                        preloaded.apply {
+                            seekTo(0)
+                            setVolume(0f, 0f)
+                            if (_isPlaying.value) {
+                                start()
+                            }
+                            setOnCompletionListener {
+                                completeDjCrossfade()
+                            }
+                            setOnErrorListener { mpErr, _, _ ->
+                                synchronized(crossfadeLock) {
+                                    if (incomingMediaPlayer === mpErr) cancelCrossfadeSafely()
+                                }
+                                true
+                            }
+                        }
                     } else {
                         releasePreloadedPlayer()
-                        incomingMediaPlayer = MediaPlayer().apply {
+                        isIncomingPrepared = false
+                        val newInMp = MediaPlayer()
+                        incomingMediaPlayer = newInMp
+                        newInMp.apply {
                             setDataSource(ctx, Uri.parse(nextTrack.contentUri))
-                            prepare() // Fast prepare for local audio storage
-                        }
-                    }
-
-                    incomingMediaPlayer?.apply {
-                        seekTo(0)
-                        setVolume(0f, 0f)
-                        if (_isPlaying.value) {
-                            start()
-                        }
-                        setOnCompletionListener {
-                            completeDjCrossfade()
-                        }
-                        setOnErrorListener { _, _, _ ->
-                            cancelCrossfadeSafely()
-                            false
+                            setOnPreparedListener { readyMp ->
+                                synchronized(crossfadeLock) {
+                                    if (incomingMediaPlayer !== readyMp || !_isCrossfading.value) {
+                                        try { readyMp.release() } catch (_: Exception) {}
+                                        return@setOnPreparedListener
+                                    }
+                                    isIncomingPrepared = true
+                                    crossfadeStartTimeMs = System.currentTimeMillis()
+                                    try {
+                                        readyMp.seekTo(0)
+                                        readyMp.setVolume(0f, 0f)
+                                        if (_isPlaying.value) {
+                                            readyMp.start()
+                                        }
+                                    } catch (e: Exception) {
+                                        Log.e("MusicPlaybackManager", "Failed starting prepared incoming player: ${e.message}")
+                                        cancelCrossfadeSafely()
+                                    }
+                                }
+                            }
+                            setOnCompletionListener { mpDone ->
+                                synchronized(crossfadeLock) {
+                                    if (incomingMediaPlayer === mpDone) {
+                                        completeDjCrossfade()
+                                    }
+                                }
+                            }
+                            setOnErrorListener { mpErr, _, _ ->
+                                synchronized(crossfadeLock) {
+                                    if (incomingMediaPlayer === mpErr) {
+                                        cancelCrossfadeSafely()
+                                    }
+                                }
+                                true
+                            }
+                            prepareAsync()
                         }
                     }
                 } catch (e: Exception) {
@@ -507,6 +721,7 @@ class MusicPlaybackManager {
                 }
             } else {
                 // Built-in real-time audio synthesizer crossfade initialization
+                isIncomingPrepared = true
                 synthIncomingTrack = nextTrack
                 synthIncomingPhase = 0.0
                 synthIncomingBeatPosition = 0.0
@@ -519,11 +734,29 @@ class MusicPlaybackManager {
             if (!_isCrossfading.value && incomingMediaPlayer == null && synthIncomingTrack == null) return
 
             val nextTrack = _incomingTrack.value
-            val nextIndex = getNextTrackIndex()
+            val targetQueue = pendingIncomingQueue
+            val wasIncomingPrepared = isIncomingPrepared
+            if (targetQueue != null) {
+                _activeQueueList.value = targetQueue
+            }
+            val listAfterQueueUpdate = _activeQueueList.value
+            val rawTargetIndex = pendingIncomingIndex ?: getNextTrackIndex()
+            val nextIndex = if (listAfterQueueUpdate.isNotEmpty()) {
+                rawTargetIndex.coerceIn(0, listAfterQueueUpdate.size - 1)
+            } else {
+                0
+            }
+
+            pendingIncomingIndex = null
+            pendingIncomingQueue = null
+            isIncomingPrepared = false
+            crossfadeOutStartGain = 1.0f
+            crossfadePausedAtMs = 0L
 
             // 1. Release outgoing player cleanly after clearing listeners to avoid stale completion callbacks
             mediaPlayer?.let { oldMp ->
                 try {
+                    oldMp.setOnPreparedListener(null)
                     oldMp.setOnCompletionListener(null)
                     oldMp.setOnErrorListener(null)
                     if (oldMp.isPlaying) oldMp.stop()
@@ -537,26 +770,59 @@ class MusicPlaybackManager {
             incomingMediaPlayer = null
 
             if (newMp != null) {
-                applyVolumeAndBalance(newMp)
-                attachAudioEffects(newMp.audioSessionId)
-                applyPlaybackParams()
-                newMp.setOnCompletionListener {
-                    onTrackCompletion()
+                if (wasIncomingPrepared) {
+                    isPrimaryPrepared = true
+                    applyVolumeAndBalance(newMp)
+                    attachAudioEffects(newMp.audioSessionId)
+                    applyPlaybackParams()
+                    newMp.setOnCompletionListener {
+                        onTrackCompletion()
+                    }
+                    newMp.setOnErrorListener { _, _, _ ->
+                        onTrackCompletion()
+                        true
+                    }
+                    if (_isPlaying.value && !newMp.isPlaying) {
+                        try { newMp.start() } catch (_: Exception) {}
+                    }
+                } else {
+                    isPrimaryPrepared = false
+                    newMp.setOnPreparedListener { readyMp ->
+                        synchronized(crossfadeLock) {
+                            if (mediaPlayer !== readyMp) {
+                                try { readyMp.release() } catch (_: Exception) {}
+                                return@setOnPreparedListener
+                            }
+                            isPrimaryPrepared = true
+                            applyVolumeAndBalance(readyMp)
+                            attachAudioEffects(readyMp.audioSessionId)
+                            applyPlaybackParams()
+                            if (_isPlaying.value && !readyMp.isPlaying) {
+                                try { readyMp.start() } catch (_: Exception) {}
+                            }
+                            prepareNextTrack()
+                        }
+                    }
+                    newMp.setOnCompletionListener { onTrackCompletion() }
+                    newMp.setOnErrorListener { _, _, _ ->
+                        onTrackCompletion()
+                        true
+                    }
                 }
-                newMp.setOnErrorListener { _, _, _ ->
-                    onTrackCompletion()
-                    true
-                }
-                if (_isPlaying.value && !newMp.isPlaying) {
-                    try { newMp.start() } catch (_: Exception) {}
-                }
+            } else {
+                isPrimaryPrepared = nextTrack?.contentUri?.isBlank() == true
+            }
+
+            if (synthIncomingTrack != null && nextTrack?.contentUri?.isBlank() == true) {
+                synthPhase = synthIncomingPhase
+                synthBeatPosition = synthIncomingBeatPosition
             }
 
             // 3. Update current track and queue metadata, preserving incoming playback position (DO NOT reset to 0:00)
             if (nextTrack != null) {
                 _currentTrack.value = nextTrack
                 currentIndex = nextIndex
-                if (newMp != null && newMp.duration > 0) {
+                if (newMp != null && wasIncomingPrepared && newMp.duration > 0) {
                     val pos = newMp.currentPosition
                     _playbackProgress.value = (pos.toFloat() / newMp.duration.toFloat()).coerceIn(0f, 1f)
                     _currentPositionSec.value = pos / 1000
@@ -574,20 +840,28 @@ class MusicPlaybackManager {
             synthIncomingTrack = null
 
             // 5. Pre-prepare upcoming track for the next transition
-            prepareNextTrack()
+            if (newMp == null || wasIncomingPrepared) {
+                prepareNextTrack()
+            }
         }
     }
 
     private fun cancelCrossfadeSafely() {
         synchronized(crossfadeLock) {
-            if (!_isCrossfading.value && incomingMediaPlayer == null) return
+            if (!_isCrossfading.value && incomingMediaPlayer == null && synthIncomingTrack == null) return
             _isCrossfading.value = false
             _crossfadeProgress.value = 0f
             _incomingTrack.value = null
             synthIncomingTrack = null
+            pendingIncomingIndex = null
+            pendingIncomingQueue = null
+            isIncomingPrepared = false
+            crossfadeOutStartGain = 1.0f
+            crossfadePausedAtMs = 0L
 
             incomingMediaPlayer?.let { inMp ->
                 try {
+                    inMp.setOnPreparedListener(null)
                     inMp.setOnCompletionListener(null)
                     inMp.setOnErrorListener(null)
                     if (inMp.isPlaying) inMp.stop()
@@ -653,21 +927,25 @@ class MusicPlaybackManager {
     // Queue & Track Navigation
     // ─────────────────────────────────────────────────────────────────────────────
 
-    fun getNextTrackIndex(): Int {
-        val list = _activeQueueList.value
+    private fun computeNextTrackIndex(list: List<MusicTrack>, fromIndex: Int): Int {
         if (list.isEmpty()) return 0
+        val safeFrom = fromIndex.coerceIn(0, list.size - 1)
         if (_repeatMode.value == RepeatMode.ONE) {
-            return currentIndex
+            return safeFrom
         }
         if (_isShuffle.value && list.size > 1) {
             var nextIdx = Random.nextInt(list.size)
-            if (nextIdx == currentIndex) nextIdx = (currentIndex + 1) % list.size
+            if (nextIdx == safeFrom) nextIdx = (safeFrom + 1) % list.size
             return nextIdx
         }
-        if (_repeatMode.value == RepeatMode.NONE && currentIndex >= list.size - 1) {
+        if (_repeatMode.value == RepeatMode.NONE && safeFrom >= list.size - 1) {
             return -1 // No next track at the end of queue in NONE repeat mode
         }
-        return (currentIndex + 1) % list.size
+        return (safeFrom + 1) % list.size
+    }
+
+    fun getNextTrackIndex(): Int {
+        return computeNextTrackIndex(_activeQueueList.value, currentIndex)
     }
 
     fun getNextTrack(): MusicTrack? {
@@ -690,14 +968,53 @@ class MusicPlaybackManager {
         cancelCrossfadeSafely()
     }
 
+    private fun canInitiateManualCrossfade(): Boolean {
+        val current = _currentTrack.value ?: return false
+        if (!_isPlaying.value) return false
+        if (!_crossfadeEnabled.value || _crossfadeSec.value <= 0) return false
+        return if (current.contentUri.isBlank()) {
+            true
+        } else {
+            mediaPlayer != null && isPrimaryPrepared
+        }
+    }
+
     fun playTrack(track: MusicTrack, queueList: List<MusicTrack>, index: Int) {
+        val safeQueue = if (queueList.isEmpty()) listOf(track) else queueList
+        val safeIndex = index.coerceIn(0, safeQueue.size - 1)
+
+        val shouldCrossfade: Boolean
+        synchronized(crossfadeLock) {
+            val current = _currentTrack.value
+            val isDifferentSelection = current == null ||
+                current.id != track.id ||
+                current.contentUri != track.contentUri ||
+                _isCrossfading.value
+            shouldCrossfade = canInitiateManualCrossfade() && isDifferentSelection
+        }
+
+        if (shouldCrossfade) {
+            triggerDjCrossfade(
+                durationMs = _crossfadeSec.value * 1000,
+                nextTrack = track,
+                targetIndex = safeIndex,
+                targetQueue = safeQueue,
+                allowRetarget = true
+            )
+            return
+        }
+
         cancelCrossfadeSafely()
+        playTrackDirect(track, safeQueue, safeIndex)
+    }
+
+    private fun playTrackDirect(track: MusicTrack, queueList: List<MusicTrack>, index: Int) {
         djPerformanceEngine?.cancelCurrentPerformance(
             equalizerFx, presetReverbFx, _eqGains.value, _reverbPreset.value, mediaPlayer, _pitch.value
         ) { duck -> applyDuckedVolume(duck) }
         _currentTrack.value = track
         _activeQueueList.value = queueList
-        currentIndex = index
+        currentIndex = if (queueList.isEmpty()) 0 else index.coerceIn(0, queueList.size - 1)
         _playbackProgress.value = 0f
         _currentPositionSec.value = 0
 
@@ -707,12 +1024,27 @@ class MusicPlaybackManager {
 
         if (track.contentUri.isNotBlank() && appContext != null) {
             try {
-                mediaPlayer?.stop()
-                mediaPlayer?.release()
-                mediaPlayer = MediaPlayer().apply {
+                isPrimaryPrepared = false
+                mediaPlayer?.let { oldMp ->
+                    try {
+                        oldMp.setOnPreparedListener(null)
+                        oldMp.setOnCompletionListener(null)
+                        oldMp.setOnErrorListener(null)
+                        oldMp.stop()
+                        oldMp.release()
+                    } catch (_: Exception) {}
+                }
+                val newMp = MediaPlayer()
+                mediaPlayer = newMp
+                newMp.apply {
                     setDataSource(appContext!!, Uri.parse(track.contentUri))
                     prepareAsync()
                     setOnPreparedListener { mp ->
+                        if (mediaPlayer !== mp) {
+                            try { mp.release() } catch (_: Exception) {}
+                            return@setOnPreparedListener
+                        }
+                        isPrimaryPrepared = true
                         applyVolumeAndBalance(mp)
                         attachAudioEffects(mp.audioSessionId)
                         applyPlaybackParams()
@@ -734,6 +1066,17 @@ class MusicPlaybackManager {
                 _isPlaying.value = true
             }
         } else {
+            mediaPlayer?.let { oldMp ->
+                try {
+                    oldMp.setOnPreparedListener(null)
+                    oldMp.setOnCompletionListener(null)
+                    oldMp.setOnErrorListener(null)
+                    if (oldMp.isPlaying) oldMp.stop()
+                    oldMp.release()
+                } catch (_: Exception) {}
+            }
+            mediaPlayer = null
+            isPrimaryPrepared = true
             if (audioTrack == null) {
                 initAudioTrack()
             }
@@ -754,10 +1097,10 @@ class MusicPlaybackManager {
         when (_repeatMode.value) {
             RepeatMode.ONE -> {
                 _currentTrack.value?.let { track ->
-                    playTrack(track, _activeQueueList.value, currentIndex)
+                    playTrackDirect(track, _activeQueueList.value, currentIndex)
                 }
             }
-            else -> playNext()
+            else -> playNextInternal(allowCrossfade = false)
         }
     }
 
@@ -792,28 +1135,98 @@ class MusicPlaybackManager {
     }
 
     fun playNext() {
-        cancelCrossfadeSafely()
-        val list = _activeQueueList.value
-        if (list.isNotEmpty()) {
-            val nextIdx = getNextTrackIndex()
-            if (nextIdx in list.indices) {
-                currentIndex = nextIdx
-                playTrack(list[currentIndex], list, currentIndex)
+        playNextInternal(allowCrossfade = true)
+    }
+
+    private fun playNextInternal(allowCrossfade: Boolean) {
+        val shouldCrossfade: Boolean
+        val list: List<MusicTrack>
+        val nextIdx: Int
+
+        synchronized(crossfadeLock) {
+            val baseList = if (_isCrossfading.value && pendingIncomingQueue != null) {
+                pendingIncomingQueue!!
             } else {
-                // End of queue in RepeatMode.NONE
-                _isPlaying.value = false
-                mediaPlayer?.pause()
+                _activeQueueList.value
             }
+            list = baseList
+            if (list.isEmpty()) {
+                cancelCrossfadeSafely()
+                return
+            }
+
+            val baseIdx = if (_isCrossfading.value && pendingIncomingIndex != null) {
+                pendingIncomingIndex!!
+            } else {
+                currentIndex
+            }
+            nextIdx = computeNextTrackIndex(list, baseIdx)
+            shouldCrossfade = allowCrossfade &&
+                nextIdx in list.indices &&
+                canInitiateManualCrossfade()
+        }
+
+        if (nextIdx in list.indices) {
+            if (shouldCrossfade) {
+                triggerDjCrossfade(
+                    durationMs = _crossfadeSec.value * 1000,
+                    nextTrack = list[nextIdx],
+                    targetIndex = nextIdx,
+                    targetQueue = list,
+                    allowRetarget = true
+                )
+            } else {
+                cancelCrossfadeSafely()
+                currentIndex = nextIdx
+                playTrackDirect(list[currentIndex], list, currentIndex)
+            }
+        } else {
+            cancelCrossfadeSafely()
+            // End of queue in RepeatMode.NONE
+            _isPlaying.value = false
+            try { mediaPlayer?.pause() } catch (_: Exception) {}
         }
     }
 
     fun playPrev() {
-        cancelCrossfadeSafely()
-        val list = _activeQueueList.value
-        if (list.isNotEmpty()) {
-            val prevIdx = if (currentIndex - 1 < 0) list.size - 1 else currentIndex - 1
+        val shouldCrossfade: Boolean
+        val list: List<MusicTrack>
+        val prevIdx: Int
+
+        synchronized(crossfadeLock) {
+            val baseList = if (_isCrossfading.value && pendingIncomingQueue != null) {
+                pendingIncomingQueue!!
+            } else {
+                _activeQueueList.value
+            }
+            list = baseList
+            if (list.isEmpty()) {
+                cancelCrossfadeSafely()
+                return
+            }
+
+            val baseIdx = if (_isCrossfading.value && pendingIncomingIndex != null) {
+                pendingIncomingIndex!!
+            } else {
+                currentIndex
+            }
+            val safeBaseIdx = baseIdx.coerceIn(0, list.size - 1)
+            prevIdx = if (safeBaseIdx - 1 < 0) list.size - 1 else safeBaseIdx - 1
+            shouldCrossfade = canInitiateManualCrossfade()
+        }
+
+        if (shouldCrossfade) {
+            triggerDjCrossfade(
+                durationMs = _crossfadeSec.value * 1000,
+                nextTrack = list[prevIdx],
+                targetIndex = prevIdx,
+                targetQueue = list,
+                allowRetarget = true
+            )
+        } else {
+            cancelCrossfadeSafely()
             currentIndex = prevIdx
-            playTrack(list[currentIndex], list, currentIndex)
+            playTrackDirect(list[currentIndex], list, currentIndex)
         }
     }
 
@@ -844,7 +1257,8 @@ class MusicPlaybackManager {
                 currentIndex--
             } else if (index == currentIndex && currentList.isNotEmpty()) {
                 val newIndex = currentIndex.coerceAtMost(currentList.size - 1)
-                playTrack(currentList[newIndex], currentList, newIndex)
+                cancelCrossfadeSafely()
+                playTrackDirect(currentList[newIndex], currentList, newIndex)
             }
             prepareNextTrack()
         }
@@ -881,6 +1295,9 @@ class MusicPlaybackManager {
         val clamped = seconds.coerceIn(0, 20)
         _crossfadeSec.value = clamped
         _crossfadeEnabled.value = clamped > 0
+        if (clamped == 0) {
+            cancelCrossfadeSafely()
+        }
         persistSettings()
         prepareNextTrack()
     }
@@ -1266,7 +1683,7 @@ class MusicPlaybackManager {
 
                         var sampleA = computeSynthTrackSample(track, synthPhase, synthBeatPosition)
 
-                        var sample = sampleA * gains.outGain
+                        var sample = sampleA * (if (isCf) (gains.outGain * crossfadeOutStartGain).coerceIn(0f, 1f) else 1f)
 
                         val incoming = synthIncomingTrack
                         if (isCf && incoming != null && incoming.contentUri.isBlank()) {
@@ -1307,9 +1724,10 @@ class MusicPlaybackManager {
                         val enabled = _crossfadeEnabled.value
 
                         if (enabled && cfSec > 0 && !_isCrossfading.value && remMs <= (cfSec * 1000) && durMs > 2000) {
-                            val next = getNextTrack()
-                            if (next != null) {
-                                triggerDjCrossfade(cfSec * 1000, next)
+                            val nextIdx = getNextTrackIndex()
+                            val list = _activeQueueList.value
+                            if (nextIdx in list.indices) {
+                                triggerDjCrossfade(cfSec * 1000, list[nextIdx], targetIndex = nextIdx)
                             }
                         }
 

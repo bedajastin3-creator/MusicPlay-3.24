@@ -179,4 +179,183 @@ class ExampleRobolectricTest {
         engine.cancelCurrentPerformance()
         assertFalse(engine.isDjEffectExecuting.value)
     }
+
+    private fun makeTestTrack(id: Int, title: String, durationSec: Int = 180): MusicTrack {
+        return MusicTrack(
+            id = id,
+            title = title,
+            artist = "Artist $id",
+            album = "Album $id",
+            genre = "Pop",
+            year = "2026",
+            trackNumber = "$id",
+            durationSec = durationSec,
+            lyrics = "",
+            folder = "Music",
+            contentUri = ""
+        )
+    }
+
+    private fun resetManagerDefaults(manager: MusicPlaybackManager) {
+        if (manager.isPlaying.value) {
+            manager.togglePlayPause()
+        }
+        manager.clearQueue()
+        manager.setCrossfadeSec(20)
+        manager.setCrossfadeEnabled(true)
+        while (manager.repeatMode.value != RepeatMode.ALL) {
+            manager.toggleRepeatMode()
+        }
+        if (manager.isShuffle.value) {
+            manager.toggleShuffle()
+        }
+    }
+
+    @Test
+    fun `clicking another song while playing initiates DJ crossfade without stopping outgoing song`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = MusicPlaybackManager.getInstance()
+        manager.setContext(context)
+        resetManagerDefaults(manager)
+
+        try {
+            val t1 = makeTestTrack(101, "Song One")
+            val t2 = makeTestTrack(102, "Song Two")
+            val t3 = makeTestTrack(103, "Song Three")
+            val queue = listOf(t1, t2, t3)
+
+            // Start playing Song One directly
+            manager.playTrack(t1, queue, 0)
+            assertTrue(manager.isPlaying.value)
+            assertEquals(t1.id, manager.currentTrack.value?.id)
+            assertFalse(manager.isCrossfading.value)
+            assertEquals(0, manager.currentIndex)
+
+            // User clicks Song Three while Song One is playing -> must NOT cut off Song One; must start DJ crossfade
+            manager.playTrack(t3, queue, 2)
+            assertTrue("Playback must continue uninterrupted during crossfade", manager.isPlaying.value)
+            assertTrue("DJ crossfade must start immediately when selecting another song", manager.isCrossfading.value)
+            assertEquals("Outgoing track must keep playing until crossfade completes", t1.id, manager.currentTrack.value?.id)
+            assertEquals("Selected track must enter as incoming crossfade track", t3.id, manager.incomingTrack.value?.id)
+            assertEquals("Outgoing index stays 0 until crossfade completes", 0, manager.currentIndex)
+        } finally {
+            resetManagerDefaults(manager)
+        }
+    }
+
+    @Test
+    fun `clicking Next and Previous while playing initiates DJ crossfade and retargets cleanly`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = MusicPlaybackManager.getInstance()
+        manager.setContext(context)
+        resetManagerDefaults(manager)
+
+        try {
+            val t1 = makeTestTrack(201, "Track 1")
+            val t2 = makeTestTrack(202, "Track 2")
+            val t3 = makeTestTrack(203, "Track 3")
+            val t4 = makeTestTrack(204, "Track 4")
+            val queue = listOf(t1, t2, t3, t4)
+
+            manager.playTrack(t2, queue, 1)
+            assertTrue(manager.isPlaying.value)
+            assertEquals(t2.id, manager.currentTrack.value?.id)
+            assertFalse(manager.isCrossfading.value)
+
+            // Click Next while playing Track 2 -> crossfades into Track 3
+            manager.playNext()
+            assertTrue(manager.isPlaying.value)
+            assertTrue("playNext must initiate DJ crossfade while playing", manager.isCrossfading.value)
+            assertEquals(t2.id, manager.currentTrack.value?.id)
+            assertEquals(t3.id, manager.incomingTrack.value?.id)
+
+            // Click Next again mid-crossfade -> advances target from Track 3 to Track 4 without stopping
+            manager.playNext()
+            assertTrue(manager.isPlaying.value)
+            assertTrue(manager.isCrossfading.value)
+            assertEquals(t4.id, manager.incomingTrack.value?.id)
+
+            // Click Previous mid-crossfade -> targets back to Track 3 smoothly
+            manager.playPrev()
+            assertTrue(manager.isPlaying.value)
+            assertTrue("playPrev must initiate DJ crossfade while playing", manager.isCrossfading.value)
+            assertEquals(t3.id, manager.incomingTrack.value?.id)
+        } finally {
+            resetManagerDefaults(manager)
+        }
+    }
+
+    @Test
+    fun `manual crossfade completes and promotes selected song and exact index`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = MusicPlaybackManager.getInstance()
+        manager.setContext(context)
+        resetManagerDefaults(manager)
+
+        try {
+            manager.setCrossfadeSec(1) // 1s crossfade for deterministic completion test
+            val t1 = makeTestTrack(301, "Intro Song")
+            val t2 = makeTestTrack(302, "Skipped Song")
+            val t3 = makeTestTrack(303, "Selected Song")
+            val queue = listOf(t1, t2, t3)
+
+            manager.playTrack(t1, queue, 0)
+            manager.playTrack(t3, queue, 2)
+            assertTrue(manager.isCrossfading.value)
+            assertEquals(t3.id, manager.incomingTrack.value?.id)
+
+            // Advance halfway through the 1s crossfade and verify smooth intermediate progress
+            Thread.sleep(550)
+            manager.processCrossfadeTickForTest()
+            assertTrue("Crossfade should still be active at midpoint", manager.isCrossfading.value)
+            assertTrue("Crossfade progress should advance smoothly", manager.crossfadeProgress.value > 0.3f)
+
+            // Wait past 1000ms total crossfade duration and process final tick
+            Thread.sleep(600)
+            manager.processCrossfadeTickForTest()
+
+            assertFalse("Crossfade should complete after duration elapses", manager.isCrossfading.value)
+            assertEquals("Incoming selected track must become currentTrack", t3.id, manager.currentTrack.value?.id)
+            assertEquals("currentIndex must match the manually selected song index", 2, manager.currentIndex)
+            assertNull(manager.incomingTrack.value)
+            assertTrue(manager.isPlaying.value)
+        } finally {
+            resetManagerDefaults(manager)
+        }
+    }
+
+    @Test
+    fun `paused playback or disabled crossfade switches songs immediately without crossfade`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = MusicPlaybackManager.getInstance()
+        manager.setContext(context)
+        resetManagerDefaults(manager)
+
+        try {
+            val t1 = makeTestTrack(401, "Song 1")
+            val t2 = makeTestTrack(402, "Song 2")
+            val t3 = makeTestTrack(403, "Song 3")
+            val queue = listOf(t1, t2, t3)
+
+            // 1. Crossfade disabled while playing -> immediate switch
+            manager.setCrossfadeEnabled(false)
+            manager.playTrack(t1, queue, 0)
+            manager.playNext()
+            assertFalse(manager.isCrossfading.value)
+            assertEquals(t2.id, manager.currentTrack.value?.id)
+            assertEquals(1, manager.currentIndex)
+
+            // 2. Re-enable crossfade, pause playback, then click Song 3 -> immediate switch without crossfade
+            manager.setCrossfadeEnabled(true)
+            manager.togglePlayPause()
+            assertFalse(manager.isPlaying.value)
+
+            manager.playTrack(t3, queue, 2)
+            assertFalse("Should not crossfade when paused", manager.isCrossfading.value)
+            assertEquals(t3.id, manager.currentTrack.value?.id)
+            assertEquals(2, manager.currentIndex)
+        } finally {
+            resetManagerDefaults(manager)
+        }
+    }
 }
