@@ -1,12 +1,25 @@
 package com.example
 
 import android.content.Context
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import com.example.audio.DjCurveType
 import com.example.audio.MusicPlaybackManager
 import com.example.audio.RepeatMode
 import com.example.data.MusicTrack
+import com.example.ui.DjCrossfadingBannerCard
+import com.example.ui.TrackOptionsDialog
+import com.example.ui.localization.EnglishStrings
+import com.example.ui.localization.LocalAppStrings
+import com.example.ui.theme.MyApplicationTheme
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -15,6 +28,9 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class ExampleRobolectricTest {
+
+    @get:Rule
+    val composeTestRule = createComposeRule()
 
     @Test
     fun `read string from context`() {
@@ -354,6 +370,145 @@ class ExampleRobolectricTest {
             assertFalse("Should not crossfade when paused", manager.isCrossfading.value)
             assertEquals(t3.id, manager.currentTrack.value?.id)
             assertEquals(2, manager.currentIndex)
+        } finally {
+            resetManagerDefaults(manager)
+        }
+    }
+
+    @Test
+    fun `removeTrackFromPlayback removes deleted song from queue and stops or advances cleanly`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = MusicPlaybackManager.getInstance()
+        manager.setContext(context)
+        resetManagerDefaults(manager)
+
+        try {
+            val t1 = makeTestTrack(501, "First")
+            val t2 = makeTestTrack(502, "Second")
+            val t3 = makeTestTrack(503, "Third")
+            manager.playTrack(t1, listOf(t1, t2, t3), 0)
+            manager.playTrack(t2, listOf(t1, t2, t3), 1)
+            assertTrue(manager.isCrossfading.value)
+
+            // Deleting the incoming track cancels crossfade and removes it from activeQueueList
+            manager.removeTrackFromPlayback(t2.id)
+            assertFalse(manager.isCrossfading.value)
+            assertEquals(listOf(t1.id, t3.id), manager.activeQueueList.value.map { it.id })
+            assertEquals(t1.id, manager.currentTrack.value?.id)
+
+            // Deleting the currently playing track advances to remaining track
+            manager.removeTrackFromPlayback(t1.id)
+            assertEquals(listOf(t3.id), manager.activeQueueList.value.map { it.id })
+            assertEquals(t3.id, manager.currentTrack.value?.id)
+
+            // Deleting the final track stops playback and clears currentTrack
+            manager.removeTrackFromPlayback(t3.id)
+            assertTrue(manager.activeQueueList.value.isEmpty())
+            assertNull(manager.currentTrack.value)
+            assertFalse(manager.isPlaying.value)
+        } finally {
+            resetManagerDefaults(manager)
+        }
+    }
+
+    @Test
+    fun `dj crossfading banner card shows Blending into when crossfading and hides when idle`() {
+        val incoming = makeTestTrack(601, "Midnight Groove")
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                DjCrossfadingBannerCard(
+                    isCrossfading = true,
+                    crossfadeProgress = 0.42f,
+                    incomingTrack = incoming
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("dj_crossfading_banner").assertIsDisplayed()
+        composeTestRule.onNodeWithText("DJ CROSSFADING").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Blending into: Midnight Groove").assertIsDisplayed()
+        composeTestRule.onNodeWithText("42%").assertIsDisplayed()
+    }
+
+    @Test
+    fun `track options dialog renders Delete Song directly below Edit Tags`() {
+        val track = makeTestTrack(701, "Sunset Echo")
+        var deleteClicked = false
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                CompositionLocalProvider(LocalAppStrings provides EnglishStrings) {
+                    TrackOptionsDialog(
+                        track = track,
+                        onDismiss = {},
+                        onEditTags = {},
+                        onDeleteSong = { deleteClicked = true },
+                        onAddToPlaylist = {},
+                        onToggleFavorite = {}
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        val editNode = composeTestRule.onNodeWithText(EnglishStrings.editTags)
+        val deleteNode = composeTestRule.onNodeWithTag("track_option_delete_song")
+        editNode.assertIsDisplayed()
+        deleteNode.assertIsDisplayed()
+        composeTestRule.onNodeWithText(EnglishStrings.deleteTrack).assertIsDisplayed()
+
+        val editBounds = editNode.getBoundsInRoot()
+        val deleteBounds = deleteNode.getBoundsInRoot()
+        assertTrue(
+            "Delete Song (${deleteBounds.top}) must appear below Edit Tags (${editBounds.bottom})",
+            deleteBounds.top >= editBounds.bottom - androidx.compose.ui.unit.Dp(1f)
+        )
+
+        deleteNode.performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(deleteClicked)
+    }
+
+    @Test
+    fun `clicking the currently playing song again initiates DJ crossfade instead of stopping and restarting`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = MusicPlaybackManager.getInstance()
+        manager.setContext(context)
+        resetManagerDefaults(manager)
+
+        try {
+            manager.setCrossfadeSec(1)
+            val t1 = makeTestTrack(801, "Same Song")
+            val t2 = makeTestTrack(802, "Other Song")
+            val queue = listOf(t1, t2)
+
+            manager.playTrack(t1, queue, 0)
+            assertTrue(manager.isPlaying.value)
+            assertEquals(t1.id, manager.currentTrack.value?.id)
+            assertFalse(manager.isCrossfading.value)
+
+            // User clicks the currently playing song again -> must NOT stop; must start DJ crossfade into t1
+            manager.playTrack(t1, queue, 0)
+            assertTrue("Playback must remain active", manager.isPlaying.value)
+            assertTrue("Re-clicking the playing song must initiate DJ crossfade", manager.isCrossfading.value)
+            assertEquals(t1.id, manager.currentTrack.value?.id)
+            assertEquals(t1.id, manager.incomingTrack.value?.id)
+
+            // Updating metadata (e.g. Favorite toggle) mid-playback/crossfade must not reset or cancel crossfade
+            val favorited = t1.copy(isFavorite = true)
+            manager.updateTrackMetadata(favorited)
+            assertTrue(manager.isCrossfading.value)
+            assertTrue(manager.currentTrack.value?.isFavorite == true)
+            assertTrue(manager.incomingTrack.value?.isFavorite == true)
+
+            // Complete the crossfade cleanly
+            Thread.sleep(1150)
+            manager.processCrossfadeTickForTest()
+            assertFalse(manager.isCrossfading.value)
+            assertEquals(t1.id, manager.currentTrack.value?.id)
+            assertEquals(0, manager.currentIndex)
+            assertTrue(manager.isPlaying.value)
         } finally {
             resetManagerDefaults(manager)
         }

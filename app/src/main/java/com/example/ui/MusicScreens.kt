@@ -1,10 +1,14 @@
 package com.example.ui
 
 import android.Manifest
+import android.app.Activity
+import android.app.RecoverableSecurityException
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.MediaStore
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
@@ -414,6 +418,9 @@ fun MusicMainScreen(
     val isPlaying by viewModel.playbackManager.isPlaying.collectAsState()
     val playbackProgress by viewModel.playbackManager.playbackProgress.collectAsState()
     val currentSecs by viewModel.playbackManager.currentPositionSec.collectAsState()
+    val isCrossfading by viewModel.playbackManager.isCrossfading.collectAsState()
+    val crossfadeProgress by viewModel.playbackManager.crossfadeProgress.collectAsState()
+    val incomingTrack by viewModel.playbackManager.incomingTrack.collectAsState()
 
     var showFullPlayer by remember { mutableStateOf(false) }
     var showTopDjDialog by remember { mutableStateOf(false) }
@@ -422,10 +429,58 @@ fun MusicMainScreen(
     val crossfadeSec by viewModel.playbackManager.crossfadeSec.collectAsState()
     var trackForOptions by remember { mutableStateOf<MusicTrack?>(null) }
     var trackForTagEdit by remember { mutableStateOf<MusicTrack?>(null) }
+    var trackForDeleteConfirm by remember { mutableStateOf<MusicTrack?>(null) }
+    var pendingSystemDeleteTrack by remember { mutableStateOf<MusicTrack?>(null) }
     var playlistForTracks by remember { mutableStateOf<Playlist?>(null) }
     
     var showAddPlaylistDialog by remember { mutableStateOf(false) }
     var showAddToPlaylistSelector by remember { mutableStateOf<MusicTrack?>(null) }
+
+    val deletePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val target = pendingSystemDeleteTrack
+        pendingSystemDeleteTrack = null
+        if (result.resultCode == Activity.RESULT_OK && target != null) {
+            viewModel.deleteTrack(target)
+        }
+    }
+
+    fun performDeleteTrack(track: MusicTrack) {
+        val uriString = track.contentUri
+        if (uriString.startsWith("content://media/") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val pendingIntent = MediaStore.createDeleteRequest(
+                    context.contentResolver,
+                    listOf(Uri.parse(uriString))
+                )
+                pendingSystemDeleteTrack = track
+                deletePermissionLauncher.launch(
+                    IntentSenderRequest.Builder(pendingIntent.intentSender).build()
+                )
+                return
+            } catch (_: Exception) {
+                pendingSystemDeleteTrack = null
+            }
+        } else if (uriString.startsWith("content://")) {
+            try {
+                context.contentResolver.delete(Uri.parse(uriString), null, null)
+            } catch (sec: SecurityException) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sec is RecoverableSecurityException) {
+                    try {
+                        pendingSystemDeleteTrack = track
+                        deletePermissionLauncher.launch(
+                            IntentSenderRequest.Builder(sec.userAction.actionIntent.intentSender).build()
+                        )
+                        return
+                    } catch (_: Exception) {
+                        pendingSystemDeleteTrack = null
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        viewModel.deleteTrack(track)
+    }
 
     val isMainContentOccluded = showLanguageDialog ||
         showTopDjDialog ||
@@ -434,6 +489,7 @@ fun MusicMainScreen(
         showAddToPlaylistSelector != null ||
         showAddPlaylistDialog ||
         trackForTagEdit != null ||
+        trackForDeleteConfirm != null ||
         playlistForTracks != null ||
         (inAppUpdateState is InAppUpdateState.UpdateAvailable)
 
@@ -776,72 +832,85 @@ fun MusicMainScreen(
         }
     ) { paddingValues ->
         CompositionLocalProvider(LocalIsAdOccludedByOverlay provides isMainContentOccluded) {
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(SpaceDarkBg)
                     .padding(paddingValues)
             ) {
-            // Screen router
-            if (tracks.isEmpty() && currentTab != "Playlists" && !isScanning) {
-                EmptyMusicStateCard(
-                    onScanClick = {
-                        if (ContextCompat.checkSelfPermission(context, permissionToRequest) == PackageManager.PERMISSION_GRANTED) {
-                            viewModel.scanLocalMusic(context)
-                        } else {
-                            permissionLauncher.launch(permissionToRequest)
+                DjCrossfadingBannerCard(
+                    isCrossfading = isCrossfading,
+                    crossfadeProgress = crossfadeProgress,
+                    incomingTrack = incomingTrack,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
+                    // Screen router
+                    if (tracks.isEmpty() && currentTab != "Playlists" && !isScanning) {
+                        EmptyMusicStateCard(
+                            onScanClick = {
+                                if (ContextCompat.checkSelfPermission(context, permissionToRequest) == PackageManager.PERMISSION_GRANTED) {
+                                    viewModel.scanLocalMusic(context)
+                                } else {
+                                    permissionLauncher.launch(permissionToRequest)
+                                }
+                            }
+                        )
+                    } else {
+                        when (currentTab) {
+                            "Queue" -> ActiveQueueScreen(
+                                viewModel = viewModel,
+                                idQueues = queues,
+                                selectedQueueId = selectedQueueId,
+                                onMoreClicked = { trackForOptions = it }
+                            )
+                            "Folders" -> FolderBrowsingScreen(
+                                tracks = tracks,
+                                onPlayTrack = { track, list ->
+                                    viewModel.playbackManager.playTrack(track, list, list.indexOf(track))
+                                },
+                                onMoreClicked = { trackForOptions = it }
+                            )
+                            "Songs" -> SongsListScreen(
+                                tracks = tracks,
+                                viewModel = viewModel,
+                                onTrackClicked = { track, list ->
+                                    viewModel.playbackManager.playTrack(track, list, list.indexOf(track))
+                                },
+                                onMoreClicked = { trackForOptions = it }
+                            )
+                            "Albums" -> AlbumGridScreen(
+                                tracks = tracks,
+                                onPlayTrack = { track, list ->
+                                    viewModel.playbackManager.playTrack(track, list, list.indexOf(track))
+                                },
+                                onMoreClicked = { trackForOptions = it }
+                            )
+                            "Artists" -> ArtistGridScreen(
+                                tracks = tracks,
+                                onPlayTrack = { track, list ->
+                                    viewModel.playbackManager.playTrack(track, list, list.indexOf(track))
+                                },
+                                onMoreClicked = { trackForOptions = it }
+                            )
+                            "Playlists" -> PlaylistsScreen(
+                                playlists = playlists,
+                                allTracks = tracks,
+                                onCreateClick = { showAddPlaylistDialog = true },
+                                onPlaylistSelect = { playlistForTracks = it },
+                                onDeleteClick = { viewModel.deletePlaylist(it) },
+                                onPlayTrack = { track, list ->
+                                    viewModel.playbackManager.playTrack(track, list, list.indexOf(track))
+                                }
+                            )
                         }
                     }
-                )
-            } else {
-                when (currentTab) {
-                    "Queue" -> ActiveQueueScreen(
-                        viewModel = viewModel,
-                        idQueues = queues,
-                        selectedQueueId = selectedQueueId,
-                        onMoreClicked = { trackForOptions = it }
-                    )
-                    "Folders" -> FolderBrowsingScreen(
-                        tracks = tracks,
-                        onPlayTrack = { track, list ->
-                            viewModel.playbackManager.playTrack(track, list, list.indexOf(track))
-                        },
-                        onMoreClicked = { trackForOptions = it }
-                    )
-                    "Songs" -> SongsListScreen(
-                        tracks = tracks,
-                        viewModel = viewModel,
-                        onTrackClicked = { track, list ->
-                            viewModel.playbackManager.playTrack(track, list, list.indexOf(track))
-                        },
-                        onMoreClicked = { trackForOptions = it }
-                    )
-                    "Albums" -> AlbumGridScreen(
-                        tracks = tracks,
-                        onPlayTrack = { track, list ->
-                            viewModel.playbackManager.playTrack(track, list, list.indexOf(track))
-                        },
-                        onMoreClicked = { trackForOptions = it }
-                    )
-                    "Artists" -> ArtistGridScreen(
-                        tracks = tracks,
-                        onPlayTrack = { track, list ->
-                            viewModel.playbackManager.playTrack(track, list, list.indexOf(track))
-                        },
-                        onMoreClicked = { trackForOptions = it }
-                    )
-                    "Playlists" -> PlaylistsScreen(
-                        playlists = playlists,
-                        allTracks = tracks,
-                        onCreateClick = { showAddPlaylistDialog = true },
-                        onPlaylistSelect = { playlistForTracks = it },
-                        onDeleteClick = { viewModel.deletePlaylist(it) },
-                        onPlayTrack = { track, list ->
-                            viewModel.playbackManager.playTrack(track, list, list.indexOf(track))
-                        }
-                    )
                 }
-            }
             }
         }
     }
@@ -885,6 +954,10 @@ fun MusicMainScreen(
                 trackForTagEdit = trackForOptions
                 trackForOptions = null
             },
+            onDeleteSong = {
+                trackForDeleteConfirm = trackForOptions
+                trackForOptions = null
+            },
             onAddToPlaylist = {
                 showAddToPlaylistSelector = trackForOptions
                 trackForOptions = null
@@ -892,6 +965,44 @@ fun MusicMainScreen(
             onToggleFavorite = {
                 viewModel.toggleFavorite(trackForOptions!!)
                 trackForOptions = null
+            }
+        )
+    }
+
+    if (trackForDeleteConfirm != null) {
+        val target = trackForDeleteConfirm!!
+        AlertDialog(
+            onDismissRequest = { trackForDeleteConfirm = null },
+            containerColor = SpaceCardBg,
+            title = {
+                Text(
+                    text = strings.deleteTrack,
+                    color = TextLight,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "${target.title} • ${target.artist}",
+                    color = TextMuted
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        trackForDeleteConfirm = null
+                        performDeleteTrack(target)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.testTag("confirm_delete_song_button")
+                ) {
+                    Text(strings.delete, color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { trackForDeleteConfirm = null }) {
+                    Text(strings.cancel, color = TextMuted)
+                }
             }
         )
     }
@@ -997,11 +1108,15 @@ fun MusicMainScreen(
             showAddToPlaylistSelector != null ||
             showAddPlaylistDialog ||
             trackForTagEdit != null ||
+            trackForDeleteConfirm != null ||
             (inAppUpdateState is InAppUpdateState.UpdateAvailable)
         PlaylistDetailDialog(
             playlist = playlistForTracks!!,
             allTracks = tracks,
             isOccludedByHigherModal = isPlaylistDialogOccluded,
+            isCrossfading = isCrossfading,
+            crossfadeProgress = crossfadeProgress,
+            incomingTrack = incomingTrack,
             onDismiss = { playlistForTracks = null },
             onRemoveTrack = { tId ->
                 viewModel.removeTrackFromPlaylist(playlistForTracks!!.playlistId, tId)
@@ -1078,45 +1193,6 @@ fun ActiveQueueScreen(
     val strings = LocalAppStrings.current
 
     Column(modifier = Modifier.fillMaxSize()) {
-        Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            colors = CardDefaults.cardColors(containerColor = SpaceCardBg),
-            shape = RoundedCornerShape(12.dp)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    val qName = idQueues.find { it.queueId == selectedQueueId }?.name ?: "Queue"
-                    Text(
-                        text = "${strings.activeQueue}: $qName",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = TealPrimary
-                    )
-                    Text(
-                        text = "${currentQueueTracks.size} ${strings.songsCount}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextMuted
-                    )
-                }
-
-                Row {
-                    IconButton(
-                        onClick = { viewModel.clearActiveQueue() },
-                        colors = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                    ) {
-                        Icon(imageVector = Icons.Filled.Delete, contentDescription = strings.clearQueue)
-                    }
-                }
-            }
-        }
 
         if (currentQueueTracks.isEmpty()) {
             Box(
@@ -2733,6 +2809,73 @@ fun PlaylistsScreen(
     }
 }
 
+@Composable
+fun DjCrossfadingBannerCard(
+    isCrossfading: Boolean,
+    crossfadeProgress: Float,
+    incomingTrack: MusicTrack?,
+    modifier: Modifier = Modifier
+) {
+    AnimatedVisibility(visible = isCrossfading) {
+        Card(
+            modifier = modifier
+                .fillMaxWidth()
+                .testTag("dj_crossfading_banner"),
+            colors = CardDefaults.cardColors(containerColor = TealPrimary.copy(alpha = 0.18f)),
+            border = BorderStroke(1.dp, TealPrimary)
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Filled.AutoAwesome,
+                            contentDescription = "DJ Mixing",
+                            tint = TealPrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "DJ CROSSFADING",
+                            style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp),
+                            color = TealPrimary
+                        )
+                    }
+                    Text(
+                        text = "${(crossfadeProgress * 100).toInt()}%",
+                        style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                        color = TextLight
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Blending into: ${incomingTrack?.title ?: "Next Song"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextLight,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                LinearProgressIndicator(
+                    progress = { crossfadeProgress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                    color = TealPrimary,
+                    trackColor = SpaceDarkBg
+                )
+            }
+        }
+    }
+}
+
 // FULL SCREEN EXPANDED PLAYER (Beautiful dark player with EQ, Audio Effects, Pitch, Speed, Lyrics, and Tag Editor!)
 @OptIn(ExperimentalAnimationApi::class)
 @Composable
@@ -2941,64 +3084,12 @@ fun FullPlayerSheet(
                 }
 
                 // Live DJ Crossfading Banner
-                AnimatedVisibility(visible = isCrossfading) {
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 8.dp),
-                        colors = CardDefaults.cardColors(containerColor = TealPrimary.copy(alpha = 0.18f)),
-                        border = BorderStroke(1.dp, TealPrimary)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Filled.AutoAwesome,
-                                        contentDescription = "DJ Mixing",
-                                        tint = TealPrimary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "DJ CROSSFADING",
-                                        style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp),
-                                        color = TealPrimary
-                                    )
-                                }
-                                Text(
-                                    text = "${(crossfadeProgress * 100).toInt()}%",
-                                    style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Bold),
-                                    color = TextLight
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "Blending into: ${incomingTrack?.title ?: "Next Song"}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextLight,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            LinearProgressIndicator(
-                                progress = { crossfadeProgress },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(4.dp)
-                                    .clip(RoundedCornerShape(2.dp)),
-                                color = TealPrimary,
-                                trackColor = SpaceDarkBg
-                            )
-                        }
-                    }
-                }
+                DjCrossfadingBannerCard(
+                    isCrossfading = isCrossfading,
+                    crossfadeProgress = crossfadeProgress,
+                    incomingTrack = incomingTrack,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                )
 
                 Spacer(modifier = Modifier.height(16.dp))
 
@@ -3547,6 +3638,7 @@ fun TrackOptionsDialog(
     track: MusicTrack,
     onDismiss: () -> Unit,
     onEditTags: () -> Unit,
+    onDeleteSong: () -> Unit,
     onAddToPlaylist: () -> Unit,
     onToggleFavorite: () -> Unit
 ) {
@@ -3565,7 +3657,7 @@ fun TrackOptionsDialog(
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
                 TextButton(
                     onClick = onToggleFavorite,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                 ) {
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Icon(imageVector = Icons.Filled.Favorite, contentDescription = "Fav", tint = TealPrimary)
@@ -3575,7 +3667,7 @@ fun TrackOptionsDialog(
                 }
                 TextButton(
                     onClick = onAddToPlaylist,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                 ) {
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Icon(imageVector = Icons.Filled.PlaylistAdd, contentDescription = "Add Playlist", tint = TealPrimary)
@@ -3585,7 +3677,7 @@ fun TrackOptionsDialog(
                 }
                 TextButton(
                     onClick = onEditTags,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                 ) {
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Icon(imageVector = Icons.Filled.Edit, contentDescription = "Edit Tags", tint = TealPrimary)
@@ -3594,8 +3686,25 @@ fun TrackOptionsDialog(
                     }
                 }
                 TextButton(
+                    onClick = onDeleteSong,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("track_option_delete_song")
+                ) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Filled.Delete,
+                            contentDescription = strings.deleteTrack,
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(strings.deleteTrack, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                TextButton(
                     onClick = onDismiss,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                 ) {
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Spacer(modifier = Modifier.width(36.dp))
@@ -3792,6 +3901,9 @@ fun PlaylistDetailDialog(
     playlist: Playlist,
     allTracks: List<MusicTrack>,
     isOccludedByHigherModal: Boolean = false,
+    isCrossfading: Boolean = false,
+    crossfadeProgress: Float = 0f,
+    incomingTrack: MusicTrack? = null,
     onDismiss: () -> Unit,
     onRemoveTrack: (Int) -> Unit,
     onPlayTrack: (MusicTrack, List<MusicTrack>) -> Unit
@@ -3820,6 +3932,13 @@ fun PlaylistDetailDialog(
                         Icon(Icons.Filled.Close, "close", tint = TextLight)
                     }
                 }
+
+                DjCrossfadingBannerCard(
+                    isCrossfading = isCrossfading,
+                    crossfadeProgress = crossfadeProgress,
+                    incomingTrack = incomingTrack,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
 
                 HorizontalDivider(color = SpaceDarkBg, modifier = Modifier.padding(vertical = 12.dp))
 

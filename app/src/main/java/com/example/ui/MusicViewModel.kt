@@ -121,6 +121,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     if (playbackManager.activeQueueList.value.isEmpty() && orderedTracks.isNotEmpty()) {
                         playbackManager.setQueue(orderedTracks, activeQueue.currentIndex)
                     }
+                } else {
+                    _queueTracks.value = emptyList()
                 }
             }.collect()
         }
@@ -249,14 +251,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 repository.updateTrack(updatedTrack)
                 
-                // If it's the current track, refresh it in the player as well
-                if (playbackManager.currentTrack.value?.id == trackId) {
-                    playbackManager.playTrack(
-                        updatedTrack,
-                        playbackManager.activeQueueList.value.map { if (it.id == trackId) updatedTrack else it },
-                        playbackManager.currentIndex
-                    )
-                }
+                // Refresh track metadata seamlessly without interrupting or crossfading active playback
+                playbackManager.updateTrackMetadata(updatedTrack)
             }
         }
     }
@@ -310,13 +306,46 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val updated = track.copy(isFavorite = !track.isFavorite)
             repository.updateTrack(updated)
-            // Refresh current playing state if modified
-            if (playbackManager.currentTrack.value?.id == track.id) {
-                playbackManager.playTrack(
-                    updated,
-                    playbackManager.activeQueueList.value.map { if (it.id == track.id) updated else it },
-                    playbackManager.currentIndex
-                )
+            // Refresh track metadata seamlessly without interrupting or crossfading active playback
+            playbackManager.updateTrackMetadata(updated)
+        }
+    }
+
+    fun deleteTrack(track: MusicTrack) {
+        playbackManager.removeTrackFromPlayback(track.id)
+        viewModelScope.launch {
+            try {
+                val trackIdStr = track.id.toString()
+
+                // Remove track ID from all playback queues
+                allQueues.value.forEach { queue ->
+                    val ids = queue.trackIdsString.split(",").filter { it.isNotEmpty() }
+                    if (ids.contains(trackIdStr)) {
+                        val filtered = ids.filter { it != trackIdStr }
+                        val adjustedIndex = if (filtered.isEmpty()) 0 else queue.currentIndex.coerceIn(0, filtered.size - 1)
+                        repository.updateQueue(
+                            queue.copy(
+                                trackIdsString = filtered.joinToString(","),
+                                currentIndex = adjustedIndex
+                            )
+                        )
+                    }
+                }
+
+                // Remove track ID from all playlists
+                allPlaylists.value.forEach { playlist ->
+                    val ids = playlist.trackIdsString.split(",").filter { it.isNotEmpty() }
+                    if (ids.contains(trackIdStr)) {
+                        val filtered = ids.filter { it != trackIdStr }
+                        repository.updatePlaylist(
+                            playlist.copy(trackIdsString = filtered.joinToString(","))
+                        )
+                    }
+                }
+
+                repository.deleteTrack(track)
+            } catch (e: Exception) {
+                Log.e("MusicViewModel", "Error deleting track ${track.id}: ${e.message}")
             }
         }
     }

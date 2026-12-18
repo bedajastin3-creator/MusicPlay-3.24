@@ -979,18 +979,36 @@ class MusicPlaybackManager {
         }
     }
 
+    fun updateTrackMetadata(updatedTrack: MusicTrack) {
+        synchronized(crossfadeLock) {
+            if (_currentTrack.value?.id == updatedTrack.id) {
+                _currentTrack.value = updatedTrack
+            }
+            if (_incomingTrack.value?.id == updatedTrack.id) {
+                _incomingTrack.value = updatedTrack
+            }
+            if (synthIncomingTrack?.id == updatedTrack.id) {
+                synthIncomingTrack = updatedTrack
+            }
+            val currentQueue = _activeQueueList.value
+            if (currentQueue.any { it.id == updatedTrack.id }) {
+                _activeQueueList.value = currentQueue.map { if (it.id == updatedTrack.id) updatedTrack else it }
+            }
+            pendingIncomingQueue?.let { pending ->
+                if (pending.any { it.id == updatedTrack.id }) {
+                    pendingIncomingQueue = pending.map { if (it.id == updatedTrack.id) updatedTrack else it }
+                }
+            }
+        }
+    }
+
     fun playTrack(track: MusicTrack, queueList: List<MusicTrack>, index: Int) {
         val safeQueue = if (queueList.isEmpty()) listOf(track) else queueList
         val safeIndex = index.coerceIn(0, safeQueue.size - 1)
 
         val shouldCrossfade: Boolean
         synchronized(crossfadeLock) {
-            val current = _currentTrack.value
-            val isDifferentSelection = current == null ||
-                current.id != track.id ||
-                current.contentUri != track.contentUri ||
-                _isCrossfading.value
-            shouldCrossfade = canInitiateManualCrossfade() && isDifferentSelection
+            shouldCrossfade = canInitiateManualCrossfade()
         }
 
         if (shouldCrossfade) {
@@ -1262,6 +1280,82 @@ class MusicPlaybackManager {
             }
             prepareNextTrack()
         }
+    }
+
+    fun removeTrackFromPlayback(trackId: Int) {
+        val wasPlaying = _isPlaying.value
+        val removedCurrent = _currentTrack.value?.id == trackId
+
+        synchronized(crossfadeLock) {
+            if (_isCrossfading.value && _incomingTrack.value?.id == trackId) {
+                cancelCrossfadeSafely()
+            } else if (pendingIncomingQueue != null) {
+                val oldPending = pendingIncomingQueue!!
+                val oldPendingIdx = pendingIncomingIndex ?: 0
+                val filteredPending = oldPending.filter { it.id != trackId }
+                if (filteredPending.isEmpty()) {
+                    pendingIncomingQueue = null
+                    pendingIncomingIndex = null
+                } else {
+                    val removedBeforePending = oldPending.take(oldPendingIdx.coerceIn(0, oldPending.size))
+                        .count { it.id == trackId }
+                    pendingIncomingQueue = filteredPending
+                    pendingIncomingIndex = (oldPendingIdx - removedBeforePending)
+                        .coerceIn(0, filteredPending.size - 1)
+                }
+            }
+        }
+
+        val currentList = _activeQueueList.value
+        val oldIndex = currentIndex
+        val removedBeforeCurrent = if (currentList.isNotEmpty()) {
+            currentList.take(oldIndex.coerceIn(0, currentList.size)).count { it.id == trackId }
+        } else {
+            0
+        }
+        val updatedList = currentList.filter { it.id != trackId }
+        _activeQueueList.value = updatedList
+
+        val newIndex = if (updatedList.isEmpty()) {
+            0
+        } else {
+            (oldIndex - removedBeforeCurrent).coerceIn(0, updatedList.size - 1)
+        }
+        currentIndex = newIndex
+
+        if (preloadedTrackUri != null && _currentTrack.value?.id == trackId) {
+            releasePreloadedPlayer()
+        }
+
+        if (removedCurrent) {
+            cancelCrossfadeSafely()
+            djPerformanceEngine?.cancelCurrentPerformance(
+                equalizerFx, presetReverbFx, _eqGains.value, _reverbPreset.value, mediaPlayer, _pitch.value
+            ) { duck -> applyDuckedVolume(duck) }
+
+            mediaPlayer?.let { oldMp ->
+                try {
+                    oldMp.setOnPreparedListener(null)
+                    oldMp.setOnCompletionListener(null)
+                    oldMp.setOnErrorListener(null)
+                    if (oldMp.isPlaying) oldMp.stop()
+                    oldMp.release()
+                } catch (_: Exception) {}
+            }
+            mediaPlayer = null
+            isPrimaryPrepared = false
+
+            if (updatedList.isNotEmpty() && wasPlaying) {
+                playTrackDirect(updatedList[newIndex], updatedList, newIndex)
+            } else {
+                _isPlaying.value = false
+                _currentTrack.value = null
+                _playbackProgress.value = 0f
+                _currentPositionSec.value = 0
+            }
+        }
+
+        prepareNextTrack()
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
