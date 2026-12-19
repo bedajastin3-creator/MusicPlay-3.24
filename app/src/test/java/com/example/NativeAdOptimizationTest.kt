@@ -851,4 +851,47 @@ class NativeAdOptimizationTest {
         assertEquals(0, unimpressedHandle.destroyCount)
         assertEquals(1, controller.getUnusedValidCount(NATIVE_AD_UNIT_1))
     }
+
+    @Test
+    fun `17 - impressed ad survives in-screen scroll detach and rebinds on scroll-back until screen exits`() {
+        val (controller, loader, _) = createHarness()
+        controller.initializeSdkOnce()
+        loader.completeInit()
+
+        controller.registerScreenDemand("albums_grid", NATIVE_AD_UNIT_2, eligibleSlotCount = 10)
+        val (handle0, cb0) = loader.completeLatestLoad(NATIVE_AD_UNIT_2)
+        val slot0 = controller.acquireAdForSlot(NATIVE_AD_UNIT_2, "albums_grid:ad_0")!!
+        controller.onViewAttached(NATIVE_AD_UNIT_2, slot0.instanceId, viewToken = 1001, placementKey = "albums_grid:ad_0")
+        cb0.onAdImpression()
+
+        // User scrolls slot 0 offscreen -> view detaches, but screen is still open so ad stays alive
+        controller.onViewDetached(NATIVE_AD_UNIT_2, slot0.instanceId, viewToken = 1001)
+        assertEquals(0, handle0.destroyCount)
+        assertEquals(slot0.instanceId, controller.peekAssignedAd(NATIVE_AD_UNIT_2, "albums_grid:ad_0")?.instanceId)
+        assertEquals(slot0.instanceId, controller.acquireAdForSlot(NATIVE_AD_UNIT_2, "albums_grid:ad_0")?.instanceId)
+
+        // Load 7 more impressed ads on the same screen -> oldest detached impressed slot (slot 0) is evicted after exceeding cap (6)
+        val handles = mutableListOf(handle0)
+        for (i in 1..7) {
+            if (controller.getUnusedValidCount(NATIVE_AD_UNIT_2) == 0) {
+                if ((loader.requestsByUnit[NATIVE_AD_UNIT_2]?.size ?: 0) == 0) {
+                    controller.acquireAdForSlot(NATIVE_AD_UNIT_2, "albums_grid:ad_$i")
+                }
+                val (h, cb) = loader.completeLatestLoad(NATIVE_AD_UNIT_2)
+                val entry = controller.acquireAdForSlot(NATIVE_AD_UNIT_2, "albums_grid:ad_$i")!!
+                controller.onViewAttached(NATIVE_AD_UNIT_2, entry.instanceId, viewToken = 1001 + i, placementKey = "albums_grid:ad_$i")
+                cb.onAdImpression()
+                controller.onViewDetached(NATIVE_AD_UNIT_2, entry.instanceId, viewToken = 1001 + i)
+                handles.add(h)
+            } else {
+                val entry = controller.acquireAdForSlot(NATIVE_AD_UNIT_2, "albums_grid:ad_$i")!!
+                controller.onViewAttached(NATIVE_AD_UNIT_2, entry.instanceId, viewToken = 1001 + i, placementKey = "albums_grid:ad_$i")
+            }
+        }
+        assertTrue("Oldest detached impressed ad should be evicted once cap is exceeded", handle0.destroyCount == 1)
+
+        // Leaving the screen releases and destroys all remaining impressed slots owned by albums_grid
+        controller.unregisterScreenDemand("albums_grid", NATIVE_AD_UNIT_2)
+        assertTrue(handles.all { it.destroyCount == 1 })
+    }
 }

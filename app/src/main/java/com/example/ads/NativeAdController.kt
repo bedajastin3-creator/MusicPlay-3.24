@@ -201,7 +201,11 @@ class NativeAdController(
     }
 
     fun unregisterScreenDemand(screenKey: String, adUnitId: String) {
+        val now = timeProvider()
         var retryToCancel: Runnable? = null
+        val toDestroy = mutableListOf<ManagedAdEntry>()
+        var changedUnit = false
+        val slotPrefix = "$screenKey:"
         synchronized(lock) {
             val pool = pools[adUnitId] ?: return
             pool.screenDemands.remove(screenKey)
@@ -209,8 +213,48 @@ class NativeAdController(
                 retryToCancel = pool.pendingRetryRunnable
                 pool.pendingRetryRunnable = null
             }
+
+            // Release all slots owned by this screen now that the screen itself is leaving
+            val iterator = pool.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                val key = entry.assignedPlacementKey
+                if (key != null && key.startsWith(slotPrefix) && !entry.isDisposed) {
+                    val outcome = releaseEntryLocked(pool, entry, now)
+                    if (outcome.removeFromPool) {
+                        iterator.remove()
+                    }
+                    outcome.toDestroy?.let { toDestroy.add(it) }
+                    if (outcome.notifyUnit) {
+                        changedUnit = true
+                    }
+                }
+            }
         }
         retryToCancel?.let { scheduler.removeCallbacks(it) }
+        if (toDestroy.isNotEmpty()) {
+            destroyEntriesSafely(toDestroy, now)
+        }
+        if (changedUnit || toDestroy.isNotEmpty()) {
+            onUnitStateChanged(adUnitId)
+        }
+    }
+
+    /**
+     * Pure read returning the currently assigned valid entry for [placementKey] so scrolling
+     * back to an already-bound slot inside the same screen renders immediately with zero flicker.
+     */
+    fun peekAssignedAd(adUnitId: String, placementKey: String): ManagedAdEntry? {
+        val now = timeProvider()
+        synchronized(lock) {
+            val pool = pools[adUnitId] ?: return null
+            return pool.entries.firstOrNull {
+                !it.isDisposed &&
+                    !it.pendingDisposal &&
+                    it.assignedPlacementKey == placementKey &&
+                    !it.isExpired(now, config.expirationMs)
+            }
+        }
     }
 
     /**
@@ -266,6 +310,10 @@ class NativeAdController(
                 available.visibleRecordedForSession = false
                 selected = available
                 shouldReplenish = true
+                val screenPrefix = placementKey.substringBefore(':', missingDelimiterValue = "")
+                if (screenPrefix.isNotEmpty()) {
+                    evictExcessDetachedImpressedSlotsLocked(pool, "$screenPrefix:", now, toDestroy)
+                }
             } else {
                 shouldReplenish = true
             }
@@ -413,11 +461,84 @@ class NativeAdController(
      *   entering [NativeAdLifecycleState.DETACHING] if any view is still attached until [onViewDetached]
      *   removes the final view token.
      */
+    private data class ReleaseOutcome(
+        val removeFromPool: Boolean,
+        val toDestroy: ManagedAdEntry?,
+        val discardedSurplus: ManagedAdEntry?,
+        val notifyUnit: Boolean
+    )
+
+    private fun releaseEntryLocked(
+        pool: UnitAdPool,
+        entry: ManagedAdEntry,
+        now: Long
+    ): ReleaseOutcome {
+        entry.assignedPlacementKey = null
+        entry.assignedAtMs = null
+        entry.visibleRecordedForSession = false
+
+        val expired = entry.isExpired(now, config.expirationMs)
+        if (expired) {
+            recordExpiredEvent(entry, now)
+        }
+        val overCapacity = !entry.impressionRecorded &&
+            !expired &&
+            countUnusedValidLocked(pool, now) >= config.maxUnusedPerUnit
+        val shouldDiscard = entry.impressionRecorded || expired || overCapacity
+
+        return if (shouldDiscard) {
+            val surplus = if (overCapacity) entry else null
+            entry.pendingDisposal = true
+            if (!entry.isAttachedToAnyView()) {
+                ReleaseOutcome(removeFromPool = true, toDestroy = entry, discardedSurplus = surplus, notifyUnit = true)
+            } else {
+                ReleaseOutcome(removeFromPool = false, toDestroy = null, discardedSurplus = surplus, notifyUnit = false)
+            }
+        } else if (entry.isAttachedToAnyView()) {
+            // Keep out of AVAILABLE count until AndroidView.onRelease finishes detaching
+            entry.state = NativeAdLifecycleState.DETACHING
+            entry.returnedFromUnusedCache = true
+            ReleaseOutcome(removeFromPool = false, toDestroy = null, discardedSurplus = null, notifyUnit = false)
+        } else {
+            entry.state = NativeAdLifecycleState.AVAILABLE
+            entry.returnedFromUnusedCache = true
+            ReleaseOutcome(removeFromPool = false, toDestroy = null, discardedSurplus = null, notifyUnit = true)
+        }
+    }
+
+    private fun evictExcessDetachedImpressedSlotsLocked(
+        pool: UnitAdPool,
+        screenPrefix: String,
+        nowMs: Long,
+        outDestroyed: MutableList<ManagedAdEntry>
+    ) {
+        val impressedForScreen = pool.entries.filter {
+            !it.isDisposed &&
+                !it.pendingDisposal &&
+                it.impressionRecorded &&
+                it.assignedPlacementKey?.startsWith(screenPrefix) == true
+        }
+        if (impressedForScreen.size <= MAX_RETAINED_IMPRESSED_PER_SCREEN) return
+
+        val detachedCandidates = impressedForScreen
+            .filter { !it.isAttachedToAnyView() }
+            .sortedBy { it.assignedAtMs ?: it.loadedAtMs }
+        var toEvictCount = impressedForScreen.size - MAX_RETAINED_IMPRESSED_PER_SCREEN
+        for (candidate in detachedCandidates) {
+            if (toEvictCount <= 0) break
+            candidate.assignedPlacementKey = null
+            candidate.assignedAtMs = null
+            candidate.visibleRecordedForSession = false
+            candidate.pendingDisposal = true
+            pool.entries.remove(candidate)
+            outDestroyed.add(candidate)
+            toEvictCount--
+        }
+    }
+
     fun releaseSlot(adUnitId: String, placementKey: String) {
         val now = timeProvider()
-        var entryToDestroy: ManagedAdEntry? = null
-        var returnedToCache = false
-        var discardedSurplus: ManagedAdEntry? = null
+        var outcome: ReleaseOutcome? = null
 
         synchronized(lock) {
             val pool = pools[adUnitId] ?: return
@@ -425,44 +546,16 @@ class NativeAdController(
                 !it.isDisposed && it.assignedPlacementKey == placementKey
             } ?: return
 
-            entry.assignedPlacementKey = null
-            entry.assignedAtMs = null
-            entry.visibleRecordedForSession = false
-
-            val expired = entry.isExpired(now, config.expirationMs)
-            if (expired) {
-                recordExpiredEvent(entry, now)
-            }
-            val overCapacity = !entry.impressionRecorded &&
-                !expired &&
-                countUnusedValidLocked(pool, now) >= config.maxUnusedPerUnit
-            val shouldDiscard = entry.impressionRecorded || expired || overCapacity
-
-            if (shouldDiscard) {
-                if (overCapacity) {
-                    discardedSurplus = entry
-                }
-                entry.pendingDisposal = true
-                if (!entry.isAttachedToAnyView()) {
-                    pool.entries.remove(entry)
-                    entryToDestroy = entry
-                }
-            } else if (entry.isAttachedToAnyView()) {
-                // Keep out of AVAILABLE count until AndroidView.onRelease finishes detaching
-                entry.state = NativeAdLifecycleState.DETACHING
-                entry.returnedFromUnusedCache = true
-            } else {
-                entry.state = NativeAdLifecycleState.AVAILABLE
-                entry.returnedFromUnusedCache = true
-                returnedToCache = true
+            outcome = releaseEntryLocked(pool, entry, now)
+            if (outcome!!.removeFromPool) {
+                pool.entries.remove(entry)
             }
         }
 
-        discardedSurplus?.let { recordSurplusDiscardedEvent(it, now) }
-        if (entryToDestroy != null) {
-            destroyEntriesSafely(listOf(entryToDestroy!!), now)
-        }
-        if (returnedToCache || entryToDestroy != null) {
+        val result = outcome ?: return
+        result.discardedSurplus?.let { recordSurplusDiscardedEvent(it, now) }
+        result.toDestroy?.let { destroyEntriesSafely(listOf(it), now) }
+        if (result.notifyUnit) {
             onUnitStateChanged(adUnitId)
         }
     }
@@ -978,5 +1071,9 @@ class NativeAdController(
                 )
             }
         }
+    }
+
+    companion object {
+        private const val MAX_RETAINED_IMPRESSED_PER_SCREEN = 6
     }
 }

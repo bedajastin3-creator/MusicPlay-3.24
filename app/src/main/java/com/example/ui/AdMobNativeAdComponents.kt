@@ -550,7 +550,16 @@ fun rememberNativeAdScreenDemand(
     val context = LocalContext.current
     val eligibleSlots = if (itemCount < cadence) 0 else (itemCount / cadence).coerceAtMost(maxSlots)
 
-    DisposableEffect(screenKey, adUnitId, eligibleSlots, deferInitialLoad) {
+    DisposableEffect(screenKey, adUnitId) {
+        onDispose {
+            AppNativeAdsManager.unregisterScreenDemand(
+                screenKey = screenKey,
+                adUnitId = adUnitId
+            )
+        }
+    }
+
+    LaunchedEffect(screenKey, adUnitId, eligibleSlots, deferInitialLoad) {
         AppNativeAdsManager.registerScreenDemand(
             context = context,
             screenKey = screenKey,
@@ -558,12 +567,6 @@ fun rememberNativeAdScreenDemand(
             eligibleSlotCount = eligibleSlots,
             deferInitialLoad = deferInitialLoad
         )
-        onDispose {
-            AppNativeAdsManager.unregisterScreenDemand(
-                screenKey = screenKey,
-                adUnitId = adUnitId
-            )
-        }
     }
 }
 
@@ -586,19 +589,14 @@ fun rememberManagedNativeAdSlot(
     } else {
         0
     }
-    val slotHolder = remember(controller, adUnitId, placementKey) { mutableStateOf<ManagedAdEntry?>(null) }
+    val slotHolder = remember(controller, adUnitId, placementKey) {
+        mutableStateOf(controller.peekAssignedAd(adUnitId, placementKey))
+    }
 
     LaunchedEffect(controller, adUnitId, placementKey, unitRevision) {
         val current = slotHolder.value
         if (current == null || current.isDisposed || current.pendingDisposal) {
             slotHolder.value = controller.acquireAdForSlot(adUnitId, placementKey)
-        }
-    }
-
-    DisposableEffect(controller, adUnitId, placementKey) {
-        onDispose {
-            slotHolder.value = null
-            controller.releaseSlot(adUnitId, placementKey)
         }
     }
 
