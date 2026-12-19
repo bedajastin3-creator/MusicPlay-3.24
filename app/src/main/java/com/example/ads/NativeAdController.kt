@@ -36,6 +36,7 @@ class NativeAdController(
     private class UnitAdPool(val adUnitId: String) {
         val entries = mutableListOf<ManagedAdEntry>()
         val screenDemands = mutableMapOf<String, Int>()
+        val waitingScreens = mutableSetOf<String>()
         var isLoading = false
         var retryAttempt = 0
         var nextRetryAllowedAtMs = 0L
@@ -181,10 +182,12 @@ class NativeAdController(
         }
 
         val now = timeProvider()
+        val hadWaitingSlot: Boolean
         synchronized(lock) {
             val pool = getOrCreatePoolLocked(adUnitId)
             val wasEmpty = pool.screenDemands.isEmpty()
             pool.screenDemands[screenKey] = eligibleSlotCount
+            hadWaitingSlot = pool.waitingScreens.remove(screenKey)
             if (wasEmpty &&
                 pool.retriesExhaustedAtMs > 0L &&
                 now >= pool.retriesExhaustedAtMs + config.retryCooldownResetMs
@@ -195,7 +198,7 @@ class NativeAdController(
                 pool.lastFailureCategory = null
             }
         }
-        if (!deferInitialLoad) {
+        if (!deferInitialLoad || hadWaitingSlot) {
             maybeRequestMoreForUnit(adUnitId)
         }
     }
@@ -209,6 +212,7 @@ class NativeAdController(
         synchronized(lock) {
             val pool = pools[adUnitId] ?: return
             pool.screenDemands.remove(screenKey)
+            pool.waitingScreens.remove(screenKey)
             if (pool.screenDemands.isEmpty()) {
                 retryToCancel = pool.pendingRetryRunnable
                 pool.pendingRetryRunnable = null
@@ -302,6 +306,7 @@ class NativeAdController(
                     !it.isExpired(now, config.expirationMs)
             }
 
+            val screenPrefix = placementKey.substringBefore(':', missingDelimiterValue = "")
             if (available != null) {
                 reusedUnused = available.returnedFromUnusedCache
                 available.state = NativeAdLifecycleState.RESERVED
@@ -309,12 +314,18 @@ class NativeAdController(
                 available.assignedAtMs = now
                 available.visibleRecordedForSession = false
                 selected = available
-                shouldReplenish = true
-                val screenPrefix = placementKey.substringBefore(':', missingDelimiterValue = "")
+                val totalDemandSlots = pool.screenDemands.values.sum()
+                val assignedCount = pool.entries.count {
+                    !it.isDisposed && !it.pendingDisposal && it.assignedPlacementKey != null
+                }
+                shouldReplenish = totalDemandSlots > assignedCount
                 if (screenPrefix.isNotEmpty()) {
                     evictExcessDetachedImpressedSlotsLocked(pool, "$screenPrefix:", now, toDestroy)
                 }
             } else {
+                if (screenPrefix.isNotEmpty() && !pool.screenDemands.containsKey(screenPrefix)) {
+                    pool.waitingScreens.add(screenPrefix)
+                }
                 shouldReplenish = true
             }
         }
@@ -635,6 +646,7 @@ class NativeAdController(
                     pool.blockedByNonRetryableError = false
                 }
                 pool.screenDemands.clear()
+                pool.waitingScreens.clear()
                 val iterator = pool.entries.iterator()
                 while (iterator.hasNext()) {
                     val entry = iterator.next()
@@ -708,6 +720,7 @@ class NativeAdController(
                     pool.retryAttempt = 0
                     pool.nextRetryAllowedAtMs = 0L
                     pool.retriesExhaustedAtMs = 0L
+                    pool.lastFailureCategory = null
                 } else {
                     return@synchronized
                 }

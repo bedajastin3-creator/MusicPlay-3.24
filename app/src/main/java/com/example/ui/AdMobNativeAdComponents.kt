@@ -29,6 +29,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -545,28 +546,74 @@ fun rememberNativeAdScreenDemand(
     adUnitId: String,
     cadence: Int,
     maxSlots: Int = Int.MAX_VALUE,
-    deferInitialLoad: Boolean = false
+    deferInitialLoad: Boolean = false,
+    controller: NativeAdController = AppNativeAdsManager.controller
 ) {
     val context = LocalContext.current
     val eligibleSlots = if (itemCount < cadence) 0 else (itemCount / cadence).coerceAtMost(maxSlots)
+    val latestEligibleSlots by rememberUpdatedState(eligibleSlots)
+    val latestDeferInitialLoad by rememberUpdatedState(deferInitialLoad)
+    val lastRegisteredSlots = remember(controller, screenKey, adUnitId) { mutableIntStateOf(eligibleSlots) }
+    val lastRegisteredDefer = remember(controller, screenKey, adUnitId) { mutableStateOf(deferInitialLoad) }
 
-    DisposableEffect(screenKey, adUnitId) {
-        onDispose {
-            AppNativeAdsManager.unregisterScreenDemand(
+    DisposableEffect(controller, screenKey, adUnitId) {
+        val slots = latestEligibleSlots
+        val defer = latestDeferInitialLoad
+        lastRegisteredSlots.intValue = slots
+        lastRegisteredDefer.value = defer
+        if (controller === AppNativeAdsManager.controller) {
+            AppNativeAdsManager.registerScreenDemand(
+                context = context,
                 screenKey = screenKey,
-                adUnitId = adUnitId
+                adUnitId = adUnitId,
+                eligibleSlotCount = slots,
+                deferInitialLoad = defer
             )
+        } else {
+            controller.registerScreenDemand(
+                screenKey = screenKey,
+                adUnitId = adUnitId,
+                eligibleSlotCount = slots,
+                deferInitialLoad = defer
+            )
+        }
+        onDispose {
+            if (controller === AppNativeAdsManager.controller) {
+                AppNativeAdsManager.unregisterScreenDemand(
+                    screenKey = screenKey,
+                    adUnitId = adUnitId
+                )
+            } else {
+                controller.unregisterScreenDemand(
+                    screenKey = screenKey,
+                    adUnitId = adUnitId
+                )
+            }
         }
     }
 
-    LaunchedEffect(screenKey, adUnitId, eligibleSlots, deferInitialLoad) {
-        AppNativeAdsManager.registerScreenDemand(
-            context = context,
-            screenKey = screenKey,
-            adUnitId = adUnitId,
-            eligibleSlotCount = eligibleSlots,
-            deferInitialLoad = deferInitialLoad
-        )
+    LaunchedEffect(controller, screenKey, adUnitId, eligibleSlots, deferInitialLoad) {
+        if (eligibleSlots == lastRegisteredSlots.intValue && deferInitialLoad == lastRegisteredDefer.value) {
+            return@LaunchedEffect
+        }
+        lastRegisteredSlots.intValue = eligibleSlots
+        lastRegisteredDefer.value = deferInitialLoad
+        if (controller === AppNativeAdsManager.controller) {
+            AppNativeAdsManager.registerScreenDemand(
+                context = context,
+                screenKey = screenKey,
+                adUnitId = adUnitId,
+                eligibleSlotCount = eligibleSlots,
+                deferInitialLoad = deferInitialLoad
+            )
+        } else {
+            controller.registerScreenDemand(
+                screenKey = screenKey,
+                adUnitId = adUnitId,
+                eligibleSlotCount = eligibleSlots,
+                deferInitialLoad = deferInitialLoad
+            )
+        }
     }
 }
 

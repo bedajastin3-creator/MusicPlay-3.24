@@ -45,6 +45,7 @@ import com.example.ui.buildGridItemsWithAds
 import com.example.ui.buildSongItemsWithAds
 import com.example.ui.isMeaningfullyVisibleInViewport
 import com.example.ui.rememberManagedNativeAdSlot
+import com.example.ui.rememberNativeAdScreenDemand
 import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.AdValue
 import com.google.android.gms.ads.nativead.NativeAd
@@ -893,5 +894,114 @@ class NativeAdOptimizationTest {
         // Leaving the screen releases and destroys all remaining impressed slots owned by albums_grid
         controller.unregisterScreenDemand("albums_grid", NATIVE_AD_UNIT_2)
         assertTrue(handles.all { it.destroyCount == 1 })
+    }
+
+    @Test
+    fun `18 - revisiting deferred Queue screen after Songs loads fresh ad even if slot queries before demand registers`() {
+        val (controller, loader, _) = createHarness()
+        controller.initializeSdkOnce()
+        loader.completeInit()
+
+        // 1. First visit to Queue (12 songs -> 1 eligible slot, deferInitialLoad = true)
+        controller.registerScreenDemand("queue_1", NATIVE_AD_UNIT_4, eligibleSlotCount = 1, deferInitialLoad = true)
+        assertEquals(0, loader.requestsByUnit[NATIVE_AD_UNIT_4]?.size ?: 0)
+        assertNull(controller.acquireAdForSlot(NATIVE_AD_UNIT_4, "queue_1:ad_0"))
+        assertEquals(1, loader.requestsByUnit[NATIVE_AD_UNIT_4]?.size ?: 0)
+
+        val (firstHandle, firstCb) = loader.completeLatestLoad(NATIVE_AD_UNIT_4)
+        val firstSlot = controller.acquireAdForSlot(NATIVE_AD_UNIT_4, "queue_1:ad_0")!!
+        controller.onViewAttached(NATIVE_AD_UNIT_4, firstSlot.instanceId, viewToken = 2001, placementKey = "queue_1:ad_0")
+        firstCb.onAdImpression()
+
+        // Single-slot screen must NOT fire a speculative 2nd request that could poison NO_FILL backoff
+        assertEquals(0, loader.requestsByUnit[NATIVE_AD_UNIT_4]?.size ?: 0)
+
+        // 2. Navigate Queue -> Songs (impressed ad is released & destroyed once detached)
+        controller.unregisterScreenDemand("queue_1", NATIVE_AD_UNIT_4)
+        controller.onViewDetached(NATIVE_AD_UNIT_4, firstSlot.instanceId, viewToken = 2001)
+        assertEquals(1, firstHandle.destroyCount)
+
+        controller.registerScreenDemand("songs_list", NATIVE_AD_UNIT_1, eligibleSlotCount = 2, deferInitialLoad = true)
+        assertNull(controller.acquireAdForSlot(NATIVE_AD_UNIT_1, "songs_list:ad_0"))
+        loader.completeLatestLoad(NATIVE_AD_UNIT_1)
+        assertNotNull(controller.acquireAdForSlot(NATIVE_AD_UNIT_1, "songs_list:ad_0"))
+        controller.unregisterScreenDemand("songs_list", NATIVE_AD_UNIT_1)
+
+        // 3. Revisit Queue simulating the race where acquireAdForSlot runs BEFORE registerScreenDemand(deferInitialLoad = true)
+        assertNull(controller.acquireAdForSlot(NATIVE_AD_UNIT_4, "queue_1:ad_0"))
+        assertEquals(0, loader.requestsByUnit[NATIVE_AD_UNIT_4]?.size ?: 0)
+        controller.registerScreenDemand("queue_1", NATIVE_AD_UNIT_4, eligibleSlotCount = 1, deferInitialLoad = true)
+        assertEquals("Waiting slot must wake deferred registration and request a fresh ad", 1, loader.requestsByUnit[NATIVE_AD_UNIT_4]?.size ?: 0)
+
+        val (secondHandle, _) = loader.completeLatestLoad(NATIVE_AD_UNIT_4)
+        val secondSlot = controller.acquireAdForSlot(NATIVE_AD_UNIT_4, "queue_1:ad_0")
+        assertNotNull(secondSlot)
+        assertNotEquals(firstSlot.instanceId, secondSlot!!.instanceId)
+        assertEquals(0, secondHandle.destroyCount)
+
+        // 4. Verify Compose tab switching (Queue -> Songs -> Queue) synchronously registers demand before slot acquires
+        val (composeController, composeLoader, _) = createHarness()
+        composeController.initializeSdkOnce()
+        composeLoader.completeInit()
+
+        var currentTab by mutableStateOf("Queue")
+        var acquiredQueueEntry by mutableStateOf<com.example.ads.ManagedAdEntry?>(null)
+
+        composeTestRule.setContent {
+            when (currentTab) {
+                "Queue" -> {
+                    rememberNativeAdScreenDemand(
+                        screenKey = "queue_1",
+                        itemCount = 15,
+                        adUnitId = NATIVE_AD_UNIT_4,
+                        cadence = 10,
+                        deferInitialLoad = true,
+                        controller = composeController
+                    )
+                    val slot = rememberManagedNativeAdSlot(
+                        screenKey = "queue_1",
+                        adUnitId = NATIVE_AD_UNIT_4,
+                        adIndex = 0,
+                        controller = composeController
+                    )
+                    acquiredQueueEntry = slot.entry
+                }
+                "Songs" -> {
+                    rememberNativeAdScreenDemand(
+                        screenKey = "songs_list",
+                        itemCount = 15,
+                        adUnitId = NATIVE_AD_UNIT_1,
+                        cadence = 10,
+                        deferInitialLoad = true,
+                        controller = composeController
+                    )
+                    rememberManagedNativeAdSlot(
+                        screenKey = "songs_list",
+                        adUnitId = NATIVE_AD_UNIT_1,
+                        adIndex = 0,
+                        controller = composeController
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        assertEquals(1, composeLoader.requestsByUnit[NATIVE_AD_UNIT_4]?.size ?: 0)
+        val (qHandle1, qCb1) = composeLoader.completeLatestLoad(NATIVE_AD_UNIT_4)
+        val qEntry1 = composeController.acquireAdForSlot(NATIVE_AD_UNIT_4, "queue_1:ad_0")!!
+        composeController.onViewAttached(NATIVE_AD_UNIT_4, qEntry1.instanceId, viewToken = 3001, placementKey = "queue_1:ad_0")
+        qCb1.onAdImpression()
+
+        // Switch Queue -> Songs
+        currentTab = "Songs"
+        composeTestRule.waitForIdle()
+        composeController.onViewDetached(NATIVE_AD_UNIT_4, qEntry1.instanceId, viewToken = 3001)
+        assertEquals(1, qHandle1.destroyCount)
+        assertEquals(1, composeLoader.requestsByUnit[NATIVE_AD_UNIT_1]?.size ?: 0)
+
+        // Switch Songs -> Queue: fresh request must fire automatically on revisit
+        currentTab = "Queue"
+        composeTestRule.waitForIdle()
+        assertEquals("Revisiting Queue tab must immediately fire a fresh native ad request", 1, composeLoader.requestsByUnit[NATIVE_AD_UNIT_4]?.size ?: 0)
+        assertNull(acquiredQueueEntry)
     }
 }
