@@ -197,14 +197,17 @@ internal fun bindAlbumNativeAdView(nativeAdView: NativeAdView, nativeAd: NativeA
     val fallbackDrawable = nativeAd.images.firstOrNull()?.drawable ?: nativeAd.icon?.drawable
 
     if (hasVisualMedia && mediaContent != null) {
+        mediaView?.mediaContent = mediaContent
         mediaView?.visibility = View.VISIBLE
         fallbackImageView?.setImageDrawable(null)
         fallbackImageView?.visibility = View.GONE
     } else if (fallbackDrawable != null) {
+        mediaView?.mediaContent = null
         mediaView?.visibility = View.GONE
         fallbackImageView?.setImageDrawable(fallbackDrawable)
         fallbackImageView?.visibility = View.VISIBLE
     } else {
+        mediaView?.mediaContent = null
         mediaView?.visibility = View.GONE
         fallbackImageView?.setImageDrawable(null)
         fallbackImageView?.visibility = View.GONE
@@ -771,14 +774,17 @@ internal fun bindCoverNativeAdView(nativeAdView: NativeAdView, nativeAd: NativeA
     val fallbackDrawable = nativeAd.images.firstOrNull()?.drawable ?: nativeAd.icon?.drawable
 
     if (hasVisualMedia && mediaContent != null) {
+        mediaView?.mediaContent = mediaContent
         mediaView?.visibility = View.VISIBLE
         fallbackImageView?.setImageDrawable(null)
         fallbackImageView?.visibility = View.GONE
     } else if (fallbackDrawable != null) {
+        mediaView?.mediaContent = null
         mediaView?.visibility = View.GONE
         fallbackImageView?.setImageDrawable(fallbackDrawable)
         fallbackImageView?.visibility = View.VISIBLE
     } else {
+        mediaView?.mediaContent = null
         mediaView?.visibility = View.GONE
         fallbackImageView?.setImageDrawable(null)
         fallbackImageView?.visibility = View.GONE

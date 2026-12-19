@@ -40,6 +40,7 @@ class NativeAdController(
         var retryAttempt = 0
         var nextRetryAllowedAtMs = 0L
         var retriesExhaustedAtMs = 0L
+        var lastFailureCategory: AdFailureCategory? = null
         var pendingRetryRunnable: Runnable? = null
         var blockedByNonRetryableError = false
     }
@@ -144,23 +145,20 @@ class NativeAdController(
                 val hasUnmetDemand = !pool.blockedByNonRetryableError &&
                     pool.screenDemands.values.sum() > 0 &&
                     countUnusedValidLocked(pool, now) < computeTargetUnusedLocked(pool)
-                if (!hasUnmetDemand) {
-                    false
-                } else if (wasDisconnected) {
-                    true
-                } else {
-                    // Already connected (e.g., Wi-Fi <-> mobile handoff): never reset or bypass
-                    // active NO_FILL backoff, pending retry timers, or exhausted retry budgets.
-                    pool.retryAttempt == 0 &&
-                        pool.retriesExhaustedAtMs == 0L &&
-                        pool.pendingRetryRunnable == null &&
-                        now >= pool.nextRetryAllowedAtMs
-                }
+                val isThrottledByNoFill = pool.lastFailureCategory == AdFailureCategory.NO_FILL_OR_RATE_LIMIT &&
+                    (now < pool.nextRetryAllowedAtMs || pool.retriesExhaustedAtMs > 0L)
+                val backoffElapsedWithoutTimer = pool.retriesExhaustedAtMs == 0L &&
+                    pool.pendingRetryRunnable == null &&
+                    now >= pool.nextRetryAllowedAtMs
+                hasUnmetDemand && ((wasDisconnected && !isThrottledByNoFill) || backoffElapsedWithoutTimer)
             }.map { pool ->
-                if (wasDisconnected) {
+                val isThrottledByNoFill = pool.lastFailureCategory == AdFailureCategory.NO_FILL_OR_RATE_LIMIT &&
+                    (now < pool.nextRetryAllowedAtMs || pool.retriesExhaustedAtMs > 0L)
+                if (wasDisconnected && !isThrottledByNoFill) {
                     pool.retryAttempt = 0
                     pool.nextRetryAllowedAtMs = 0L
                     pool.retriesExhaustedAtMs = 0L
+                    pool.lastFailureCategory = null
                     pool.pendingRetryRunnable?.let { runnablesToCancel.add(it) }
                     pool.pendingRetryRunnable = null
                 }
@@ -171,7 +169,12 @@ class NativeAdController(
         unitsToRecover.forEach { maybeRequestMoreForUnit(it) }
     }
 
-    fun registerScreenDemand(screenKey: String, adUnitId: String, eligibleSlotCount: Int) {
+    fun registerScreenDemand(
+        screenKey: String,
+        adUnitId: String,
+        eligibleSlotCount: Int,
+        deferInitialLoad: Boolean = false
+    ) {
         if (eligibleSlotCount <= 0) {
             unregisterScreenDemand(screenKey, adUnitId)
             return
@@ -189,9 +192,12 @@ class NativeAdController(
                 pool.retryAttempt = 0
                 pool.nextRetryAllowedAtMs = 0L
                 pool.retriesExhaustedAtMs = 0L
+                pool.lastFailureCategory = null
             }
         }
-        maybeRequestMoreForUnit(adUnitId)
+        if (!deferInitialLoad) {
+            maybeRequestMoreForUnit(adUnitId)
+        }
     }
 
     fun unregisterScreenDemand(screenKey: String, adUnitId: String) {
@@ -518,7 +524,8 @@ class NativeAdController(
      * retries, invalidates in-flight load callbacks via [sessionGeneration], and keeps the
      * controller reusable if an Activity restarts later.
      */
-    fun clearUiSession() {
+    fun clearUiSession(preserveUnusedAds: Boolean = false) {
+        val now = timeProvider()
         val toDestroy = mutableListOf<ManagedAdEntry>()
         val runnablesToCancel = mutableListOf<Runnable>()
         synchronized(lock) {
@@ -527,31 +534,51 @@ class NativeAdController(
                 pool.pendingRetryRunnable?.let { runnablesToCancel.add(it) }
                 pool.pendingRetryRunnable = null
                 pool.isLoading = false
-                pool.retryAttempt = 0
-                pool.nextRetryAllowedAtMs = 0L
-                pool.retriesExhaustedAtMs = 0L
-                pool.blockedByNonRetryableError = false
+                if (!preserveUnusedAds) {
+                    pool.retryAttempt = 0
+                    pool.nextRetryAllowedAtMs = 0L
+                    pool.retriesExhaustedAtMs = 0L
+                    pool.lastFailureCategory = null
+                    pool.blockedByNonRetryableError = false
+                }
                 pool.screenDemands.clear()
                 val iterator = pool.entries.iterator()
                 while (iterator.hasNext()) {
                     val entry = iterator.next()
+                    val wasAssigned = entry.assignedPlacementKey != null
                     entry.assignedPlacementKey = null
                     entry.assignedAtMs = null
                     entry.visibleRecordedForSession = false
-                    entry.pendingDisposal = true
-                    if (!entry.isAttachedToAnyView()) {
-                        iterator.remove()
-                        toDestroy.add(entry)
+                    val expired = entry.isExpired(now, config.expirationMs)
+                    val canKeepUnused = preserveUnusedAds &&
+                        !entry.isDisposed &&
+                        !entry.pendingDisposal &&
+                        !entry.impressionRecorded &&
+                        !expired
+                    if (canKeepUnused) {
+                        if (entry.isAttachedToAnyView()) {
+                            entry.state = NativeAdLifecycleState.DETACHING
+                            entry.returnedFromUnusedCache = true
+                        } else if (wasAssigned || entry.state != NativeAdLifecycleState.AVAILABLE) {
+                            entry.state = NativeAdLifecycleState.AVAILABLE
+                            entry.returnedFromUnusedCache = true
+                        }
+                    } else {
+                        entry.pendingDisposal = true
+                        if (!entry.isAttachedToAnyView()) {
+                            iterator.remove()
+                            toDestroy.add(entry)
+                        }
                     }
                 }
             }
         }
         runnablesToCancel.forEach { scheduler.removeCallbacks(it) }
-        destroyEntriesSafely(toDestroy, timeProvider())
+        destroyEntriesSafely(toDestroy, now)
     }
 
     fun clearAllForShutdown() {
-        clearUiSession()
+        clearUiSession(preserveUnusedAds = false)
     }
 
     fun getUnusedValidCount(adUnitId: String): Int = synchronized(lock) {
@@ -602,11 +629,11 @@ class NativeAdController(
             if (pool.isLoading || pool.pendingRetryRunnable != null) {
                 return@synchronized
             }
-            if (now < pool.nextRetryAllowedAtMs) {
-                scheduleRetryLocked(pool, (pool.nextRetryAllowedAtMs - now).coerceAtLeast(1L))
+            if (!networkAvailable) {
                 return@synchronized
             }
-            if (!networkAvailable) {
+            if (now < pool.nextRetryAllowedAtMs) {
+                scheduleRetryLocked(pool, (pool.nextRetryAllowedAtMs - now).coerceAtLeast(1L))
                 return@synchronized
             }
 
@@ -683,6 +710,7 @@ class NativeAdController(
                         pool.retryAttempt = 0
                         pool.nextRetryAllowedAtMs = 0L
                         pool.retriesExhaustedAtMs = 0L
+                        pool.lastFailureCategory = null
 
                         if (countUnusedValidLocked(pool, loadTimeMs) >= config.maxUnusedPerUnit) {
                             discardImmediately = true
@@ -724,6 +752,7 @@ class NativeAdController(
 
                         val pool = getOrCreatePoolLocked(adUnitId)
                         pool.isLoading = false
+                        pool.lastFailureCategory = category
 
                         when (category) {
                             AdFailureCategory.NON_RETRYABLE -> {

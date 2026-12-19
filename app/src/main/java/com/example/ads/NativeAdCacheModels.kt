@@ -11,15 +11,15 @@ const val NATIVE_AD_EXPIRATION_MS: Long = 60L * 60L * 1000L
 
 data class NativeAdCacheConfig(
     val defaultUnusedTarget: Int = 1,
-    val expandedUnusedReserveTarget: Int = 2,
+    val expandedUnusedReserveTarget: Int = 1,
     val maxUnusedPerUnit: Int = 2,
     val expirationMs: Long = NATIVE_AD_EXPIRATION_MS,
-    val maxTransientRetries: Int = 5,
-    val maxNoFillRetries: Int = 4,
-    val transientBaseRetryDelayMs: Long = 3_000L,
-    val noFillBaseRetryDelayMs: Long = 8_000L,
-    val maxRetryDelayMs: Long = 90_000L,
-    val retryCooldownResetMs: Long = 90_000L,
+    val maxTransientRetries: Int = 3,
+    val maxNoFillRetries: Int = 2,
+    val transientBaseRetryDelayMs: Long = 10_000L,
+    val noFillBaseRetryDelayMs: Long = 60_000L,
+    val maxRetryDelayMs: Long = 300_000L,
+    val retryCooldownResetMs: Long = 300_000L,
     val minVisibleAreaFraction: Float = 0.5f
 )
 

@@ -366,11 +366,17 @@ object AppNativeAdsManager {
         return unitRevisions[adUnitId] ?: 0
     }
 
-    fun registerScreenDemand(context: Context, screenKey: String, adUnitId: String, eligibleSlotCount: Int) {
+    fun registerScreenDemand(
+        context: Context,
+        screenKey: String,
+        adUnitId: String,
+        eligibleSlotCount: Int,
+        deferInitialLoad: Boolean = false
+    ) {
         if (appContext == null) {
             appContext = context.applicationContext
         }
-        controller.registerScreenDemand(screenKey, adUnitId, eligibleSlotCount)
+        controller.registerScreenDemand(screenKey, adUnitId, eligibleSlotCount, deferInitialLoad)
     }
 
     fun unregisterScreenDemand(screenKey: String, adUnitId: String) {
@@ -402,7 +408,7 @@ object AppNativeAdsManager {
      * while keeping the singleton reusable if an Activity restarts in the same MusicPlaybackService process.
      */
     fun onHostActivityFinishing() {
-        controller.clearUiSession()
+        controller.clearUiSession(preserveUnusedAds = true)
     }
 
     fun getDiagnosticsSnapshot(): NativeAdDiagnosticsSnapshot = controller.getDiagnosticsSnapshot()
@@ -538,17 +544,19 @@ fun rememberNativeAdScreenDemand(
     itemCount: Int,
     adUnitId: String,
     cadence: Int,
-    maxSlots: Int = Int.MAX_VALUE
+    maxSlots: Int = Int.MAX_VALUE,
+    deferInitialLoad: Boolean = false
 ) {
     val context = LocalContext.current
     val eligibleSlots = if (itemCount < cadence) 0 else (itemCount / cadence).coerceAtMost(maxSlots)
 
-    DisposableEffect(screenKey, adUnitId, eligibleSlots) {
+    DisposableEffect(screenKey, adUnitId, eligibleSlots, deferInitialLoad) {
         AppNativeAdsManager.registerScreenDemand(
             context = context,
             screenKey = screenKey,
             adUnitId = adUnitId,
-            eligibleSlotCount = eligibleSlots
+            eligibleSlotCount = eligibleSlots,
+            deferInitialLoad = deferInitialLoad
         )
         onDispose {
             AppNativeAdsManager.unregisterScreenDemand(

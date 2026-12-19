@@ -199,7 +199,7 @@ class NativeAdOptimizationTest {
         controller.initializeSdkOnce()
         loader.completeInit()
 
-        // Songs screen opens with 25 songs -> 2 eligible slots -> loads conservative reserve (1 + 1 up to target 2)
+        // Songs screen opens with 25 songs -> 2 eligible slots -> loads strictly 1 ad (no speculative double-loading)
         controller.registerScreenDemand("songs_list", NATIVE_AD_UNIT_1, eligibleSlotCount = 2)
         assertEquals(1, loader.requestsByUnit[NATIVE_AD_UNIT_1]?.size ?: 0)
         assertEquals(0, loader.requestsByUnit[NATIVE_AD_UNIT_2]?.size ?: 0)
@@ -207,14 +207,15 @@ class NativeAdOptimizationTest {
         assertEquals(0, loader.requestsByUnit[NATIVE_AD_UNIT_4]?.size ?: 0)
         assertEquals(0, loader.requestsByUnit[NATIVE_AD_UNIT_5]?.size ?: 0)
 
-        // First ad finishes loading -> manager loads 2nd reserve ad up to expanded target 2
+        // First ad finishes loading -> manager holds 1 unused ad and does NOT fire a wasteful 2nd request yet
         loader.completeLatestLoad(NATIVE_AD_UNIT_1)
         assertEquals(1, controller.getUnusedValidCount(NATIVE_AD_UNIT_1))
-        assertEquals(1, loader.requestsByUnit[NATIVE_AD_UNIT_1]?.size ?: 0) // 2nd in flight
+        assertEquals(0, loader.requestsByUnit[NATIVE_AD_UNIT_1]?.size ?: 0)
 
-        // Claim slot 0 (gets 1st unique ad)
+        // Claim slot 0 (gets 1st unique ad) -> NOW replenishes 1 ad for the next slot
         val slot0 = controller.acquireAdForSlot(NATIVE_AD_UNIT_1, "songs_list:ad_0")
         assertNotNull(slot0)
+        assertEquals(1, loader.requestsByUnit[NATIVE_AD_UNIT_1]?.size ?: 0)
         // Slot 1 has NO ad ready yet -> MUST return null instead of duplicating slot 0!
         val slot1BeforeFill = controller.acquireAdForSlot(NATIVE_AD_UNIT_1, "songs_list:ad_1")
         assertNull(slot1BeforeFill)
@@ -254,6 +255,7 @@ class NativeAdOptimizationTest {
         val tracker = NativeAdDiagnosticsTracker(timeProvider = { now }, debugLoggingEnabled = false)
         val controller = NativeAdController(
             config = NativeAdCacheConfig(
+                expandedUnusedReserveTarget = 2,
                 transientBaseRetryDelayMs = 10_000L,
                 noFillBaseRetryDelayMs = 30_000L,
                 maxNoFillRetries = 3,
@@ -295,8 +297,13 @@ class NativeAdOptimizationTest {
         controller.onAppForegroundChanged(true)
         assertEquals(0, loader.requestsByUnit[NATIVE_AD_UNIT_2]?.size ?: 0)
 
-        // Network returns -> recovers immediately!
+        // Network returns while NO_FILL backoff is still active -> respects backoff (no request burst)
         loader.networkAvailable = true
+        controller.onConnectivityChanged(true)
+        assertEquals(0, loader.requestsByUnit[NATIVE_AD_UNIT_2]?.size ?: 0)
+
+        // Advance past the 60s NO_FILL backoff -> retry fires cleanly on recovery
+        now += 60_000L
         controller.onConnectivityChanged(true)
         assertEquals(1, loader.requestsByUnit[NATIVE_AD_UNIT_2]?.size ?: 0)
 
@@ -668,8 +675,20 @@ class NativeAdOptimizationTest {
         controller.registerScreenDemand("songs_list", NATIVE_AD_UNIT_1, eligibleSlotCount = 1)
         assertEquals(1, loader.requestsByUnit[NATIVE_AD_UNIT_1]?.size ?: 0)
 
-        // And genuine Offline -> Online transition resets active backoff immediately
+        // Brief Offline -> Online flap during active NO_FILL backoff MUST preserve throttling
         loader.failLatestLoad(NATIVE_AD_UNIT_1, AdRequest.ERROR_CODE_NO_FILL)
+        assertEquals(1, scheduler.pendingTasks.size)
+        loader.networkAvailable = false
+        controller.onConnectivityChanged(false)
+        loader.networkAvailable = true
+        controller.onConnectivityChanged(true)
+        assertEquals("NO_FILL backoff must survive connectivity flap", 0, loader.requestsByUnit[NATIVE_AD_UNIT_1]?.size ?: 0)
+        assertEquals(1, scheduler.pendingTasks.size)
+
+        // Advance past retry delay -> transient network error DOES recover immediately on Offline -> Online
+        now += 30_000L
+        scheduler.runDueTasks(now)
+        loader.failLatestLoad(NATIVE_AD_UNIT_1, AdRequest.ERROR_CODE_NETWORK_ERROR)
         assertEquals(1, scheduler.pendingTasks.size)
         loader.networkAvailable = false
         controller.onConnectivityChanged(false)
@@ -743,10 +762,15 @@ class NativeAdOptimizationTest {
         assertEquals("co.musicplay.ap", context.packageName)
 
         val defaultConfig = NativeAdCacheConfig()
-        assertEquals(3_000L, defaultConfig.transientBaseRetryDelayMs)
-        assertEquals(8_000L, defaultConfig.noFillBaseRetryDelayMs)
-        assertEquals(90_000L, defaultConfig.maxRetryDelayMs)
-        assertEquals(90_000L, defaultConfig.retryCooldownResetMs)
+        assertEquals(1, defaultConfig.defaultUnusedTarget)
+        assertEquals(1, defaultConfig.expandedUnusedReserveTarget)
+        assertEquals(2, defaultConfig.maxUnusedPerUnit)
+        assertEquals(3, defaultConfig.maxTransientRetries)
+        assertEquals(2, defaultConfig.maxNoFillRetries)
+        assertEquals(10_000L, defaultConfig.transientBaseRetryDelayMs)
+        assertEquals(60_000L, defaultConfig.noFillBaseRetryDelayMs)
+        assertEquals(300_000L, defaultConfig.maxRetryDelayMs)
+        assertEquals(300_000L, defaultConfig.retryCooldownResetMs)
 
         val albumView = com.example.ui.createAlbumNativeAdView(context)
         assertNotNull(albumView.layoutParams)
@@ -803,5 +827,28 @@ class NativeAdOptimizationTest {
         val slot = controller.acquireAdForSlot(com.example.ui.NATIVE_AD_UNIT_COVER, "full_player_cover:ad_0")
         assertNotNull(slot)
         assertEquals(com.example.ui.NATIVE_AD_UNIT_COVER, slot!!.adUnitId)
+    }
+
+    @Test
+    fun `16 - deferInitialLoad waits until slot requested and preserveUnusedAds retains un-impressed ads across activity close`() {
+        val (controller, loader, _) = createHarness()
+        controller.initializeSdkOnce()
+        loader.completeInit()
+
+        // Below-the-fold list registers demand with deferInitialLoad = true -> zero wasted launch requests
+        controller.registerScreenDemand("songs_list", NATIVE_AD_UNIT_1, eligibleSlotCount = 3, deferInitialLoad = true)
+        assertEquals(0, loader.requestsByUnit[NATIVE_AD_UNIT_1]?.size ?: 0)
+
+        // When user scrolls to slot 0, acquireAdForSlot triggers the single load
+        assertNull(controller.acquireAdForSlot(NATIVE_AD_UNIT_1, "songs_list:ad_0"))
+        assertEquals(1, loader.requestsByUnit[NATIVE_AD_UNIT_1]?.size ?: 0)
+
+        val (unimpressedHandle, _) = loader.completeLatestLoad(NATIVE_AD_UNIT_1)
+        assertEquals(1, controller.getUnusedValidCount(NATIVE_AD_UNIT_1))
+
+        // Activity finishes while MusicPlaybackService stays alive -> valid un-impressed ad is preserved
+        controller.clearUiSession(preserveUnusedAds = true)
+        assertEquals(0, unimpressedHandle.destroyCount)
+        assertEquals(1, controller.getUnusedValidCount(NATIVE_AD_UNIT_1))
     }
 }

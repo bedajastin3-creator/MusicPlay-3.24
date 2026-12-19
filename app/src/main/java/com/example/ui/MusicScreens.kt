@@ -1228,7 +1228,8 @@ fun ActiveQueueScreen(
                 screenKey = queueScreenKey,
                 itemCount = currentQueueTracks.size,
                 adUnitId = NATIVE_AD_UNIT_4,
-                cadence = 10
+                cadence = 10,
+                deferInitialLoad = true
             )
             val queueItemsWithAds = remember(currentQueueTracks) {
                 buildSongItemsWithAds(realItems = currentQueueTracks)
@@ -1539,7 +1540,8 @@ fun SongsListScreen(
         screenKey = "songs_list",
         itemCount = sortedTracks.size,
         adUnitId = NATIVE_AD_UNIT_1,
-        cadence = 10
+        cadence = 10,
+        deferInitialLoad = true
     )
     val songListItems = remember(sortedTracks) {
         buildSongItemsWithAds(realItems = sortedTracks)
@@ -2097,7 +2099,8 @@ fun CategorySongsDetailView(
                 screenKey = detailScreenKey,
                 itemCount = tracks.size,
                 adUnitId = NATIVE_AD_UNIT_4,
-                cadence = 10
+                cadence = 10,
+                deferInitialLoad = true
             )
             val songItemsWithAds = remember(tracks) {
                 buildSongItemsWithAds(realItems = tracks)
@@ -2630,7 +2633,8 @@ fun PlaylistsScreen(
         itemCount = 1,
         adUnitId = NATIVE_AD_UNIT_5,
         cadence = 1,
-        maxSlots = 1
+        maxSlots = 1,
+        deferInitialLoad = true
     )
 
     ProvideScrollAdViewport { viewportModifier ->
@@ -3952,7 +3956,8 @@ fun PlaylistDetailDialog(
                         screenKey = playlistScreenKey,
                         itemCount = playlistTracks.size,
                         adUnitId = NATIVE_AD_UNIT_5,
-                        cadence = 10
+                        cadence = 10,
+                        deferInitialLoad = true
                     )
                     val playlistItemsWithAds = remember(playlistTracks) {
                         buildSongItemsWithAds(realItems = playlistTracks)
