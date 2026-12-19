@@ -55,9 +55,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.view.ViewGroup
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.audio.DjCurveType
@@ -378,7 +382,11 @@ fun MusicMainScreen(
     inAppUpdateState: InAppUpdateState = InAppUpdateState.Idle,
     onStartAppUpdate: () -> Unit = {},
     onDismissAppUpdate: (Int) -> Unit = {},
-    onCompleteAppUpdate: () -> Unit = {}
+    onCompleteAppUpdate: () -> Unit = {},
+    showRatingDialog: Boolean = false,
+    onEvaluateRatingPrompt: (isPlaying: Boolean, hasActiveOverlay: Boolean, hasActiveUpdateDialog: Boolean) -> Unit = { _, _, _ -> },
+    onSubmitRatingReview: (rating: Int, comment: String) -> Unit = { _, _ -> },
+    onDismissRatingDialog: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -491,7 +499,26 @@ fun MusicMainScreen(
         trackForTagEdit != null ||
         trackForDeleteConfirm != null ||
         playlistForTracks != null ||
+        showRatingDialog ||
         (inAppUpdateState is InAppUpdateState.UpdateAvailable)
+
+    val hasOtherOverlayOpen = showLanguageDialog ||
+        showTopDjDialog ||
+        (showFullPlayer && currentPlayingTrack != null) ||
+        trackForOptions != null ||
+        showAddToPlaylistSelector != null ||
+        showAddPlaylistDialog ||
+        trackForTagEdit != null ||
+        trackForDeleteConfirm != null ||
+        playlistForTracks != null
+    val hasActiveUpdateDialog = inAppUpdateState is InAppUpdateState.UpdateAvailable
+
+    LaunchedEffect(isPlaying, hasOtherOverlayOpen, hasActiveUpdateDialog) {
+        if (!isPlaying && !hasOtherOverlayOpen && !hasActiveUpdateDialog) {
+            kotlinx.coroutines.delay(4_000L)
+            onEvaluateRatingPrompt(false, false, false)
+        }
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -1109,6 +1136,7 @@ fun MusicMainScreen(
             showAddPlaylistDialog ||
             trackForTagEdit != null ||
             trackForDeleteConfirm != null ||
+            showRatingDialog ||
             (inAppUpdateState is InAppUpdateState.UpdateAvailable)
         PlaylistDetailDialog(
             playlist = playlistForTracks!!,
@@ -1145,6 +1173,13 @@ fun MusicMainScreen(
         InAppUpdateDownloadedBanner(
             onCompleteUpdate = onCompleteAppUpdate,
             modifier = Modifier.padding(16.dp)
+        )
+    }
+
+    if (showRatingDialog) {
+        RatingRequestDialog(
+            onSubmitReview = onSubmitRatingReview,
+            onDismiss = onDismissRatingDialog
         )
     }
 }
@@ -2943,21 +2978,55 @@ fun FullPlayerSheet(
         maxSlots = 1
     )
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        SideEffect {
+            dialogWindow?.apply {
+                setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                setBackgroundDrawableResource(android.R.color.transparent)
+                setDimAmount(0f)
+                WindowCompat.setDecorFitsSystemWindows(this, false)
+            }
+        }
+
         Surface(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("full_player_surface"),
             color = SpaceDarkBg
         ) {
             ProvideScrollAdViewport { viewportModifier ->
-                Column(
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxSize()
                         .then(viewportModifier)
-                        .verticalScroll(rememberScrollState())
-                        .padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Top
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .displayCutoutPadding(),
+                    contentAlignment = Alignment.TopCenter
                 ) {
+                    val horizontalPadding = if (maxWidth < 360.dp) 16.dp else 24.dp
+                    val coverSize = minOf(
+                        maxWidth - (horizontalPadding * 2) - 24.dp,
+                        maxHeight * 0.36f
+                    ).coerceIn(180.dp, 300.dp)
+                    val verticalGap = if (maxHeight < 640.dp) 12.dp else 20.dp
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 560.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = horizontalPadding, vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Top
+                    ) {
                 // Top controls bar
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -2986,12 +3055,12 @@ fun FullPlayerSheet(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(verticalGap))
 
                 // Beautiful Real Album Cover art centered with optional spinning/elevation frame
                 Box(
                     modifier = Modifier
-                        .size(260.dp)
+                        .size(coverSize)
                         .clip(RoundedCornerShape(32.dp))
                         .background(SpaceCardBg),
                     contentAlignment = Alignment.Center
@@ -3032,7 +3101,7 @@ fun FullPlayerSheet(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(verticalGap))
 
                 // Track title & metadata
                 Text(
@@ -3631,6 +3700,7 @@ fun FullPlayerSheet(
                     }
                 }
             }
+                }
             }
         }
     }

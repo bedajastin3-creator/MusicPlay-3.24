@@ -14,8 +14,8 @@ android {
     applicationId = "co.musicplay.ap"
     minSdk = 24
     targetSdk = 36
-    versionCode = 351
-    versionName = "3.51"
+    versionCode = 352
+    versionName = "3.52"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -127,6 +127,8 @@ dependencies {
   implementation(libs.play.services.ads)
   implementation(libs.play.app.update)
   implementation(libs.play.app.update.ktx)
+  implementation(libs.play.review)
+  implementation(libs.play.review.ktx)
   implementation(libs.converter.moshi)
   implementation(libs.firebase.ai)
   implementation(libs.kotlinx.coroutines.android)

@@ -43,6 +43,10 @@ class MainActivity : ComponentActivity() {
         com.example.update.InAppUpdateManager.getInstance(applicationContext)
     }
 
+    private val appRatingManager by lazy {
+        com.example.rating.AppRatingManager.getInstance(applicationContext)
+    }
+
     private val appUpdateLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
@@ -82,10 +86,16 @@ class MainActivity : ComponentActivity() {
         // Check for official Google Play In-App Updates on launch
         inAppUpdateManager.checkForAppUpdate(isManualCheck = false)
 
+        // Track cold launches for non-intrusive rating prompt scheduling
+        if (savedInstanceState == null) {
+            appRatingManager.recordAppLaunch()
+        }
+
         setContent {
             val currentLanguage by viewModel.currentLanguage.collectAsState()
             val currentStrings = remember(currentLanguage) { getAppStrings(currentLanguage) }
             val updateState by inAppUpdateManager.updateState.collectAsState()
+            val showRatingDialog by appRatingManager.shouldShowRatingDialog.collectAsState()
 
             CompositionLocalProvider(
                 LocalAppLanguage provides currentLanguage,
@@ -106,6 +116,24 @@ class MainActivity : ComponentActivity() {
                             },
                             onCompleteAppUpdate = {
                                 inAppUpdateManager.completeUpdate()
+                            },
+                            showRatingDialog = showRatingDialog,
+                            onEvaluateRatingPrompt = { isPlaying, hasActiveOverlay, hasActiveUpdateDialog ->
+                                appRatingManager.evaluateAutoPrompt(
+                                    isPlaying = isPlaying,
+                                    hasActiveOverlay = hasActiveOverlay,
+                                    hasActiveUpdateDialog = hasActiveUpdateDialog
+                                )
+                            },
+                            onSubmitRatingReview = { rating, comment ->
+                                appRatingManager.submitReview(
+                                    activity = this@MainActivity,
+                                    rating = rating,
+                                    comment = comment
+                                )
+                            },
+                            onDismissRatingDialog = {
+                                appRatingManager.dismissPrompt()
                             }
                         )
                     }
