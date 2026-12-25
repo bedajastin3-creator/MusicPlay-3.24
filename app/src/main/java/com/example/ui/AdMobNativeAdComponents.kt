@@ -103,11 +103,29 @@ fun Context.findActivity(): Activity? {
  * Kept independent from Native Ad caching and disposal.
  */
 object CrossfadeRewardedAdManager {
+    private const val AD_EXPIRATION_MS = 60L * 60L * 1000L
+    private const val NO_FILL_RETRY_COOLDOWN_MS = 120_000L
+    private const val TRANSIENT_RETRY_COOLDOWN_MS = 30_000L
+
     private var rewardedAd: RewardedAd? = null
+    private var loadedAtMs: Long = 0L
     private var isLoading = false
+    private var isShowing = false
+    private var nextRetryAllowedAtMs: Long = 0L
+
+    private fun hasValidAd(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val ad = rewardedAd ?: return false
+        if ((nowMs - loadedAtMs) >= AD_EXPIRATION_MS) {
+            rewardedAd = null
+            loadedAtMs = 0L
+            return false
+        }
+        return ad != null
+    }
 
     fun preload(context: Context) {
-        if (rewardedAd != null || isLoading) return
+        val now = System.currentTimeMillis()
+        if (hasValidAd(now) || isLoading || isShowing || now < nextRetryAllowedAtMs) return
         isLoading = true
         val adRequest = AdRequest.Builder().build()
         RewardedAd.load(
@@ -117,14 +135,26 @@ object CrossfadeRewardedAdManager {
             object : RewardedAdLoadCallback() {
                 override fun onAdLoaded(ad: RewardedAd) {
                     rewardedAd = ad
+                    loadedAtMs = System.currentTimeMillis()
                     isLoading = false
+                    nextRetryAllowedAtMs = 0L
                     Log.d("AdMobRewarded", "Crossfade rewarded ad preloaded successfully")
                 }
 
                 override fun onAdFailedToLoad(error: LoadAdError) {
                     rewardedAd = null
+                    loadedAtMs = 0L
                     isLoading = false
-                    Log.w("AdMobRewarded", "Failed to load crossfade rewarded ad: ${error.message}")
+                    val cooldownMs = if (error.code == AdRequest.ERROR_CODE_NO_FILL) {
+                        NO_FILL_RETRY_COOLDOWN_MS
+                    } else {
+                        TRANSIENT_RETRY_COOLDOWN_MS
+                    }
+                    nextRetryAllowedAtMs = System.currentTimeMillis() + cooldownMs
+                    Log.w(
+                        "AdMobRewarded",
+                        "Failed to load crossfade rewarded ad (code=${error.code}): ${error.message}"
+                    )
                 }
             }
         )
@@ -132,27 +162,48 @@ object CrossfadeRewardedAdManager {
 
     fun showAd(context: Context, onComplete: () -> Unit) {
         val activity = context.findActivity()
-        val ad = rewardedAd
-        if (activity != null && ad != null) {
-            ad.fullScreenContentCallback = object : FullScreenContentCallback() {
-                override fun onAdDismissedFullScreenContent() {
-                    rewardedAd = null
-                    preload(context)
-                    onComplete()
-                }
+        if (isShowing || activity == null || activity.isFinishing || activity.isDestroyed) {
+            onComplete()
+            return
+        }
+        if (!hasValidAd()) {
+            preload(context)
+            onComplete()
+            return
+        }
+        val ad = rewardedAd ?: run {
+            onComplete()
+            return
+        }
 
-                override fun onAdFailedToShowFullScreenContent(adError: com.google.android.gms.ads.AdError) {
-                    rewardedAd = null
-                    preload(context)
-                    onComplete()
-                }
+        val completed = AtomicBoolean(false)
+        fun finishOnce() {
+            if (completed.compareAndSet(false, true)) {
+                isShowing = false
+                rewardedAd = null
+                loadedAtMs = 0L
+                onComplete()
             }
+        }
+
+        isShowing = true
+        ad.fullScreenContentCallback = object : FullScreenContentCallback() {
+            override fun onAdDismissedFullScreenContent() {
+                // Do not eagerly reload after dismiss; the next DJ settings visit preloads on demand.
+                finishOnce()
+            }
+
+            override fun onAdFailedToShowFullScreenContent(adError: com.google.android.gms.ads.AdError) {
+                finishOnce()
+            }
+        }
+        try {
             ad.show(activity) { rewardItem ->
                 Log.d("AdMobRewarded", "User earned reward: ${rewardItem.amount} ${rewardItem.type}")
             }
-        } else {
-            preload(context)
-            onComplete()
+        } catch (e: Exception) {
+            Log.w("AdMobRewarded", "Failed to show crossfade rewarded ad: ${e.message}")
+            finishOnce()
         }
     }
 }

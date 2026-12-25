@@ -2,29 +2,20 @@ package com.example
 
 import android.app.Activity
 import android.content.Context
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsNotSelected
-import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performTextClearance
-import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.example.rating.AppRatingManager
-import com.example.rating.PlayReviewLauncher
-import com.example.rating.RatingPromptConfig
-import com.example.rating.RatingSubmissionOutcome
-import com.example.ui.MAX_REVIEW_COMMENT_LENGTH
-import com.example.ui.RatingRequestDialog
+import com.example.rating.OfficialPlayReviewClient
+import com.example.rating.ReviewPromptConfig
+import com.example.rating.ReviewTriggerResult
+import com.example.ui.RateMusicPlayCard
 import com.example.ui.theme.MyApplicationTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -40,236 +31,172 @@ class RatingRequestFeatureTest {
     @get:Rule
     val composeTestRule = createComposeRule()
 
-    private class FakePlayReviewLauncher(
-        private val shouldFailInAppReview: Boolean = false
-    ) : PlayReviewLauncher {
-        var inAppReviewCalls = 0
-        var storeListingCalls = 0
-        var lastCopiedComment: String? = null
+    private class RecordingReviewClient(
+        private val flowSucceeds: Boolean = true,
+        private val storeOpens: Boolean = true,
+        private val errorCode: Int? = null
+    ) : OfficialPlayReviewClient {
+        var reviewFlowCalls = 0
+        var playStoreFallbackCalls = 0
 
-        override fun launchInAppReview(activity: Activity, onFallbackToStore: () -> Unit) {
-            inAppReviewCalls++
-            if (shouldFailInAppReview) {
-                onFallbackToStore()
-            }
+        override fun launchOfficialReviewFlow(
+            activity: Activity,
+            onComplete: (succeeded: Boolean, errorCode: Int?, errorMessage: String?) -> Unit
+        ) {
+            reviewFlowCalls++
+            onComplete(flowSucceeds, errorCode, if (flowSucceeds) null else "Unavailable")
         }
 
-        override fun openPlayStoreListing(context: Context, commentToCopy: String?): Boolean {
-            storeListingCalls++
-            lastCopiedComment = commentToCopy
-            return true
+        override fun openPlayStoreListing(context: Context): Boolean {
+            playStoreFallbackCalls++
+            return storeOpens
         }
     }
 
     @Test
-    fun `stars start empty, update progressively on tap, and allow changing rating freely`() {
+    fun `rate card renders cleanly and triggers official review callback directly`() {
+        var clicks = 0
         composeTestRule.setContent {
             MyApplicationTheme {
-                RatingRequestDialog(
-                    onSubmitReview = { _, _ -> },
-                    onDismiss = {}
-                )
+                RateMusicPlayCard(onRateClick = { clicks++ })
             }
         }
 
-        // Heading and core controls render clearly
-        composeTestRule.onNodeWithText("We Know How Much You Enjoy MusicPlay! 🎵").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Share Your Experience").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("SUBMIT REVIEW").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("Maybe Later").performScrollTo().assertIsDisplayed()
-
-        // All 5 stars must initially be empty (unselected)
-        for (star in 1..5) {
-            composeTestRule.onNodeWithTag("rating_star_$star").assertIsNotSelected()
-        }
-
-        // Tap star 3 -> stars 1..3 selected, 4..5 unselected
-        composeTestRule.onNodeWithTag("rating_star_3").performClick()
-        for (star in 1..3) {
-            composeTestRule.onNodeWithTag("rating_star_$star").assertIsSelected()
-        }
-        for (star in 4..5) {
-            composeTestRule.onNodeWithTag("rating_star_$star").assertIsNotSelected()
-        }
-
-        // Change to star 5 -> all 5 selected
-        composeTestRule.onNodeWithTag("rating_star_5").performClick()
-        for (star in 1..5) {
-            composeTestRule.onNodeWithTag("rating_star_$star").assertIsSelected()
-        }
-
-        // Change down to star 2 -> only 1..2 selected
-        composeTestRule.onNodeWithTag("rating_star_2").performClick()
-        for (star in 1..2) {
-            composeTestRule.onNodeWithTag("rating_star_$star").assertIsSelected()
-        }
-        for (star in 3..5) {
-            composeTestRule.onNodeWithTag("rating_star_$star").assertIsNotSelected()
-        }
+        composeTestRule.onNodeWithTag("rate_app_card").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Rate MusicPlay").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("rate_app_button").performClick()
+        assertEquals(1, clicks)
     }
 
     @Test
-    fun `submit validates rating, supports editing comment with counter cap, and maybe later dismisses`() {
-        var submittedRating: Int? = null
-        var submittedComment: String? = null
-        var dismissed = false
-
-        composeTestRule.setContent {
-            MyApplicationTheme {
-                RatingRequestDialog(
-                    onSubmitReview = { rating, comment ->
-                        submittedRating = rating
-                        submittedComment = comment
-                    },
-                    onDismiss = { dismissed = true }
-                )
-            }
-        }
-
-        // Submit without selecting a star -> shows validation error, does not submit
-        composeTestRule.onNodeWithTag("submit_review_button").performScrollTo().performClick()
-        composeTestRule.onNodeWithTag("rating_validation_error").performScrollTo().assertIsDisplayed()
-        assertNull(submittedRating)
-
-        // Enter & edit comment, confirm counter updates and respects max length
-        composeTestRule.onNodeWithTag("rating_comment_input").performTextInput("Great sound!")
-        composeTestRule.onNodeWithText("12 / $MAX_REVIEW_COMMENT_LENGTH").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("rating_comment_input").performTextClearance()
-        val overLimit = "a".repeat(MAX_REVIEW_COMMENT_LENGTH + 20)
-        composeTestRule.onNodeWithTag("rating_comment_input").performTextInput(overLimit)
-        composeTestRule.onNodeWithText("$MAX_REVIEW_COMMENT_LENGTH / $MAX_REVIEW_COMMENT_LENGTH").assertIsDisplayed()
-
-        // Edit to a realistic review and select 4 stars, then submit
-        composeTestRule.onNodeWithTag("rating_comment_input").performTextClearance()
-        composeTestRule.onNodeWithTag("rating_comment_input").performTextInput("  Smooth DJ crossfade!  ")
-        composeTestRule.onNodeWithTag("rating_star_4").performClick()
-        composeTestRule.onNodeWithTag("submit_review_button").performClick()
-
-        assertEquals(4, submittedRating)
-        assertEquals("Smooth DJ crossfade!", submittedComment)
-
-        // Maybe Later dismisses cleanly
-        composeTestRule.onNodeWithTag("maybe_later_button").performClick()
-        assertTrue(dismissed)
-    }
-
-    @Test
-    fun `rating dialog renders cleanly under light color scheme as well`() {
-        composeTestRule.setContent {
-            MaterialTheme(colorScheme = lightColorScheme()) {
-                RatingRequestDialog(
-                    onSubmitReview = { _, _ -> },
-                    onDismiss = {}
-                )
-            }
-        }
-
-        composeTestRule.onNodeWithTag("rating_request_dialog").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("rating_star_1").performClick()
-        composeTestRule.onNodeWithTag("rating_star_1").assertIsSelected()
-    }
-
-    @Test
-    fun `manager respects playback state, sessions, dismissal cooldowns, and Google Play flows`() {
+    fun `automatic review requires 7 days, 10 debounced listening sessions, idle state, and 90-day cooldown`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val prefs = context.getSharedPreferences("test_rating_prefs", Context.MODE_PRIVATE)
-        prefs.edit().clear().commit()
-
-        val dayMs = 24L * 60L * 60L * 1000L
+        val prefs = context.getSharedPreferences("test_official_auto_review", Context.MODE_PRIVATE).apply {
+            edit().clear().commit()
+        }
+        val minuteMs = 60L * 1000L
+        val dayMs = 24L * 60L * minuteMs
         var now = 1_000_000L
-        val launcher = FakePlayReviewLauncher()
+
+        val client = RecordingReviewClient(flowSucceeds = true)
         val manager = AppRatingManager(
             context = context,
-            config = RatingPromptConfig(),
-            reviewLauncher = launcher,
+            config = ReviewPromptConfig(),
+            reviewClient = client,
             timeProvider = { now },
             prefs = prefs
         )
-
-        // First 2 sessions -> not eligible yet
-        manager.recordAppLaunch()
-        manager.recordAppLaunch()
-        assertFalse(manager.evaluateAutoPrompt(isPlaying = false, hasActiveOverlay = false, hasActiveUpdateDialog = false))
-
-        // 3rd session, but < 3 days old -> still not eligible
-        manager.recordAppLaunch()
-        assertFalse(manager.evaluateAutoPrompt(isPlaying = false, hasActiveOverlay = false, hasActiveUpdateDialog = false))
-
-        // Advance 3 days, but music is playing or overlay is open -> must NOT interrupt
-        now += 3 * dayMs
-        assertFalse(manager.evaluateAutoPrompt(isPlaying = true, hasActiveOverlay = false, hasActiveUpdateDialog = false))
-        assertFalse(manager.evaluateAutoPrompt(isPlaying = false, hasActiveOverlay = true, hasActiveUpdateDialog = false))
-        assertFalse(manager.evaluateAutoPrompt(isPlaying = false, hasActiveOverlay = false, hasActiveUpdateDialog = true))
-
-        // Idle & eligible -> displays once per session
-        assertTrue(manager.evaluateAutoPrompt(isPlaying = false, hasActiveOverlay = false, hasActiveUpdateDialog = false))
-        assertTrue(manager.shouldShowRatingDialog.value)
-
-        // Dismiss ("Maybe Later") -> 14-day cooldown
-        manager.dismissPrompt()
-        assertFalse(manager.shouldShowRatingDialog.value)
-        manager.recordAppLaunch()
-        now += 13 * dayMs
-        assertFalse(manager.evaluateAutoPrompt(isPlaying = false, hasActiveOverlay = false, hasActiveUpdateDialog = false))
-
-        now += 1 * dayMs // day 14 since 1st dismissal
-        assertTrue(manager.evaluateAutoPrompt(isPlaying = false, hasActiveOverlay = false, hasActiveUpdateDialog = false))
-        manager.dismissPrompt()
-
-        // 2nd dismissal -> 30-day cooldown
-        manager.recordAppLaunch()
-        now += 29 * dayMs
-        assertFalse(manager.evaluateAutoPrompt(isPlaying = false, hasActiveOverlay = false, hasActiveUpdateDialog = false))
-        now += 1 * dayMs
-        assertTrue(manager.evaluateAutoPrompt(isPlaying = false, hasActiveOverlay = false, hasActiveUpdateDialog = false))
-
         val activity = Robolectric.buildActivity(Activity::class.java).create().get()
 
-        // Invalid rating rejected
-        assertEquals(
-            RatingSubmissionOutcome.INVALID_RATING,
-            manager.submitReview(activity, rating = 0, comment = "No stars")
-        )
+        manager.recordAppLaunch()
 
-        // Star-only review routes to official Google Play In-App Review API
-        assertEquals(
-            RatingSubmissionOutcome.LAUNCHED_IN_APP_REVIEW,
-            manager.submitReview(activity, rating = 4, comment = "")
-        )
-        assertEquals(1, launcher.inAppReviewCalls)
-        assertEquals(0, launcher.storeListingCalls)
+        // First listening session recorded; rapid repeat within 30 minutes ignored
+        assertTrue(manager.recordListeningSession())
+        now += 5 * minuteMs
+        assertFalse(manager.recordListeningSession())
 
-        // Post-review cooldown (90 days) prevents repeated prompts
+        // Record remaining 9 sessions spaced properly
+        repeat(9) {
+            now += 31 * minuteMs
+            assertTrue(manager.recordListeningSession())
+        }
+        assertEquals(10, prefs.getInt(AppRatingManager.KEY_LISTENING_SESSIONS, 0))
+
+        // Less than 7 days old -> must NOT request
+        assertFalse(manager.isEligibleForAutoRequest())
+        manager.maybeRequestAutoReview(activity, isPlaying = false, hasActiveOverlay = false, hasActiveUpdateFlow = false)
+        assertEquals(0, client.reviewFlowCalls)
+
+        // Advance past day 7, verify blocked during playback, overlay, or update flow
+        now += 7 * dayMs
+        assertTrue(manager.isEligibleForAutoRequest())
+        manager.maybeRequestAutoReview(activity, isPlaying = true, hasActiveOverlay = false, hasActiveUpdateFlow = false)
+        manager.maybeRequestAutoReview(activity, isPlaying = false, hasActiveOverlay = true, hasActiveUpdateFlow = false)
+        manager.maybeRequestAutoReview(activity, isPlaying = false, hasActiveOverlay = false, hasActiveUpdateFlow = true)
+        assertEquals(0, client.reviewFlowCalls)
+
+        // Idle & unobstructed -> launches official Google Play In-App Review directly
+        var autoResult: ReviewTriggerResult? = null
+        manager.maybeRequestAutoReview(activity, isPlaying = false, hasActiveOverlay = false, hasActiveUpdateFlow = false) {
+            autoResult = it
+        }
+        assertEquals(ReviewTriggerResult.FLOW_COMPLETED, autoResult)
+        assertEquals(1, client.reviewFlowCalls)
+        assertEquals(0, client.playStoreFallbackCalls)
+
+        // Cooldown prevents repeating for 90 days
         manager.recordAppLaunch()
         now += 89 * dayMs
-        assertFalse(manager.evaluateAutoPrompt(isPlaying = false, hasActiveOverlay = false, hasActiveUpdateDialog = false))
+        assertFalse(manager.isEligibleForAutoRequest())
         now += 1 * dayMs
-        assertTrue(manager.evaluateAutoPrompt(isPlaying = false, hasActiveOverlay = false, hasActiveUpdateDialog = false))
+        assertTrue(manager.isEligibleForAutoRequest())
+    }
 
-        // Written comment copies text and opens official Play Store listing
-        assertEquals(
-            RatingSubmissionOutcome.OPENED_PLAY_STORE_WITH_COMMENT,
-            manager.submitReview(activity, rating = 5, comment = "Love offline playback!")
-        )
-        assertEquals(1, launcher.storeListingCalls)
-        assertEquals("Love offline playback!", launcher.lastCopiedComment)
+    @Test
+    fun `manual review falls back to Play Store only on failure while automatic review stays silent`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dayMs = 24L * 60L * 60L * 1000L
+        var now = 5_000_000L
+        val activity = Robolectric.buildActivity(Activity::class.java).create().get()
 
-        // In-App Review failure falls back cleanly to Play Store listing
-        val failingLauncher = FakePlayReviewLauncher(shouldFailInAppReview = true)
-        val fallbackManager = AppRatingManager(
+        // Manual failure -> opens official Play Store fallback
+        val failingManualClient = RecordingReviewClient(flowSucceeds = false, storeOpens = true, errorCode = -1)
+        val manualManager = AppRatingManager(
             context = context,
-            config = RatingPromptConfig(),
-            reviewLauncher = failingLauncher,
+            reviewClient = failingManualClient,
             timeProvider = { now },
-            prefs = context.getSharedPreferences("test_rating_fallback_prefs", Context.MODE_PRIVATE).also {
-                it.edit().clear().commit()
+            prefs = context.getSharedPreferences("test_manual_fail_prefs", Context.MODE_PRIVATE).apply {
+                edit().clear().commit()
             }
         )
-        assertEquals(
-            RatingSubmissionOutcome.OPENED_PLAY_STORE_FALLBACK,
-            fallbackManager.submitReview(activity, rating = 3, comment = "")
+        var manualResult: ReviewTriggerResult? = null
+        manualManager.requestManualReview(activity) { manualResult = it }
+        assertEquals(1, failingManualClient.reviewFlowCalls)
+        assertEquals(1, failingManualClient.playStoreFallbackCalls)
+        assertEquals(ReviewTriggerResult.OPENED_PLAY_STORE_FALLBACK, manualResult)
+
+        // Automatic failure -> silent, NO Play Store redirect
+        val failingAutoClient = RecordingReviewClient(flowSucceeds = false, storeOpens = true, errorCode = -1)
+        val autoPrefs = context.getSharedPreferences("test_auto_fail_prefs", Context.MODE_PRIVATE).apply {
+            edit().clear().commit()
+        }
+        val autoManager = AppRatingManager(
+            context = context,
+            config = ReviewPromptConfig(minListeningSessions = 1, minDaysSinceFirstLaunch = 0L),
+            reviewClient = failingAutoClient,
+            timeProvider = { now },
+            prefs = autoPrefs
         )
-        assertEquals(1, failingLauncher.inAppReviewCalls)
-        assertEquals(1, failingLauncher.storeListingCalls)
+        autoManager.recordAppLaunch()
+        autoManager.recordListeningSession()
+        now += dayMs
+
+        var autoResult: ReviewTriggerResult? = null
+        autoManager.maybeRequestAutoReview(activity, isPlaying = false, hasActiveOverlay = false, hasActiveUpdateFlow = false) {
+            autoResult = it
+        }
+        assertEquals(1, failingAutoClient.reviewFlowCalls)
+        assertEquals(0, failingAutoClient.playStoreFallbackCalls)
+        assertEquals(ReviewTriggerResult.FAILED_SILENT, autoResult)
+    }
+
+    @Test
+    fun `finishing activity skips launching review flow safely`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val client = RecordingReviewClient(flowSucceeds = true)
+        val manager = AppRatingManager(
+            context = context,
+            reviewClient = client,
+            prefs = context.getSharedPreferences("test_lifecycle_prefs", Context.MODE_PRIVATE).apply {
+                edit().clear().commit()
+            }
+        )
+        val activity = Robolectric.buildActivity(Activity::class.java).create().get()
+        activity.finish()
+
+        var result: ReviewTriggerResult? = null
+        manager.requestManualReview(activity) { result = it }
+        assertEquals(ReviewTriggerResult.SKIPPED_LIFECYCLE_INVALID, result)
+        assertEquals(0, client.reviewFlowCalls)
     }
 }

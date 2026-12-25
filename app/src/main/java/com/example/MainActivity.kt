@@ -32,7 +32,6 @@ import com.example.ui.localization.LocalAppLanguage
 import com.example.ui.localization.LocalAppStrings
 import com.example.ui.localization.getAppStrings
 import com.example.ui.AppNativeAdsManager
-import com.example.ui.CrossfadeRewardedAdManager
 import com.example.ui.theme.MyApplicationTheme
 
 class MainActivity : ComponentActivity() {
@@ -53,16 +52,15 @@ class MainActivity : ComponentActivity() {
         if (result.resultCode != RESULT_OK) {
             Log.w("MainActivity", "In-app update flow cancelled or failed with code: ${result.resultCode}")
         }
+        inAppUpdateManager.onUpdateFlowResult(result.resultCode)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        // Initialize Google Mobile Ads SDK once per app lifecycle; preload rewarded ad only after init completes
-        AppNativeAdsManager.initializeMobileAds(this) {
-            CrossfadeRewardedAdManager.preload(this)
-        }
+        // Initialize Google Mobile Ads SDK once per app lifecycle (ads load strictly on demand)
+        AppNativeAdsManager.initializeMobileAds(this)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -95,7 +93,6 @@ class MainActivity : ComponentActivity() {
             val currentLanguage by viewModel.currentLanguage.collectAsState()
             val currentStrings = remember(currentLanguage) { getAppStrings(currentLanguage) }
             val updateState by inAppUpdateManager.updateState.collectAsState()
-            val showRatingDialog by appRatingManager.shouldShowRatingDialog.collectAsState()
 
             CompositionLocalProvider(
                 LocalAppLanguage provides currentLanguage,
@@ -117,23 +114,19 @@ class MainActivity : ComponentActivity() {
                             onCompleteAppUpdate = {
                                 inAppUpdateManager.completeUpdate()
                             },
-                            showRatingDialog = showRatingDialog,
-                            onEvaluateRatingPrompt = { isPlaying, hasActiveOverlay, hasActiveUpdateDialog ->
-                                appRatingManager.evaluateAutoPrompt(
+                            onRecordListeningSession = {
+                                appRatingManager.recordListeningSession()
+                            },
+                            onEvaluateAutoReview = { isPlaying, hasActiveOverlay, hasActiveUpdateFlow ->
+                                appRatingManager.maybeRequestAutoReview(
+                                    activity = this@MainActivity,
                                     isPlaying = isPlaying,
                                     hasActiveOverlay = hasActiveOverlay,
-                                    hasActiveUpdateDialog = hasActiveUpdateDialog
+                                    hasActiveUpdateFlow = hasActiveUpdateFlow
                                 )
                             },
-                            onSubmitRatingReview = { rating, comment ->
-                                appRatingManager.submitReview(
-                                    activity = this@MainActivity,
-                                    rating = rating,
-                                    comment = comment
-                                )
-                            },
-                            onDismissRatingDialog = {
-                                appRatingManager.dismissPrompt()
+                            onRateAppClick = {
+                                appRatingManager.requestManualReview(activity = this@MainActivity)
                             }
                         )
                     }
@@ -142,14 +135,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        inAppUpdateManager.registerListener()
+    }
+
     override fun onResume() {
         super.onResume()
         inAppUpdateManager.onResume(this, appUpdateLauncher)
     }
 
+    override fun onStop() {
+        super.onStop()
+        inAppUpdateManager.unregisterListener()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
-        inAppUpdateManager.cleanup()
         if (isFinishing && !isChangingConfigurations) {
             AppNativeAdsManager.onHostActivityFinishing()
         }

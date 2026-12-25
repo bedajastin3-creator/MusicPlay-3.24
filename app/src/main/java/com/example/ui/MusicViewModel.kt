@@ -85,19 +85,16 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     val smartAudioContentType = playbackManager.smartAudioContentType
 
+    private var startupSyncTriggered = false
+
     init {
         playbackManager.setContext(application)
         viewModelScope.launch {
             try {
-                repository.cleanFakeAndDuplicateTracks()
-                loadQueue(selectedQueueId.value)
-                val hasPermission = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                    androidx.core.content.ContextCompat.checkSelfPermission(application, android.Manifest.permission.READ_MEDIA_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                } else {
-                    androidx.core.content.ContextCompat.checkSelfPermission(application, android.Manifest.permission.READ_EXTERNAL_STORAGE) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                }
-                if (hasPermission) {
-                    scanLocalMusic(application)
+                // Show cached Room library immediately on startup with zero blocking scan
+                loadQueue(selectedQueueId.value, resetPosition = false)
+                if (hasAudioReadPermission(application)) {
+                    ensureLibrarySynced(application)
                 }
             } catch (e: Exception) {
                 Log.e("MusicViewModel", "Error initializing local music: ${e.message}")
@@ -129,11 +126,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // MULTI-QUEUE ACTIONS (Iconic Musicolet!)
-    fun loadQueue(queueId: Int) {
+    fun loadQueue(queueId: Int, resetPosition: Boolean = true) {
         viewModelScope.launch {
             _selectedQueueId.value = queueId
             val queue = repository.getQueueById(queueId)
-            val tracks = allTracks.first()
+            val tracks = repository.getAllTracksList()
             if (queue != null && tracks.isNotEmpty()) {
                 val idList = queue.trackIdsString.split(",")
                     .filter { it.isNotEmpty() }
@@ -143,9 +140,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 val orderedTracks = idList.mapNotNull { map[it] }
                 
                 _queueTracks.value = orderedTracks
-                playbackManager.setQueue(orderedTracks, queue.currentIndex)
-                if (orderedTracks.isNotEmpty()) {
-                    playbackManager.seekToProgress(0f)
+                if (resetPosition || playbackManager.activeQueueList.value.isEmpty()) {
+                    playbackManager.setQueue(orderedTracks, queue.currentIndex)
+                    if (resetPosition && orderedTracks.isNotEmpty()) {
+                        playbackManager.seekToProgress(0f)
+                    }
                 }
             }
         }
@@ -354,19 +353,72 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _currentTab.value = tab
     }
 
-    fun scanLocalMusic(context: android.content.Context) {
+    private fun hasAudioReadPermission(context: Context): Boolean {
+        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.READ_MEDIA_AUDIO
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        } else {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    /**
+     * Runs at most once per ViewModel lifecycle to avoid double-scanning from both init
+     * and Compose LaunchedEffect. On first launch performs a full background scan; on
+     * subsequent launches uses the cached Room library immediately and only checks for
+     * newly added or removed songs.
+     */
+    fun ensureLibrarySynced(context: Context) {
+        if (startupSyncTriggered) return
+        startupSyncTriggered = true
+        val initialScanDone = prefs.getBoolean(KEY_INITIAL_SCAN_DONE, false)
+        scanLocalMusic(context = context, forceFullScan = !initialScanDone, showIndicatorIfCached = !initialScanDone)
+    }
+
+    fun scanLocalMusic(
+        context: Context,
+        forceFullScan: Boolean = true,
+        showIndicatorIfCached: Boolean = true
+    ) {
         if (_isScanning.value) return
         viewModelScope.launch {
-            _isScanning.value = true
+            val hasCachedTracks = if (showIndicatorIfCached) {
+                false
+            } else {
+                repository.getAllTracksList().isNotEmpty()
+            }
+            val shouldShowSpinner = showIndicatorIfCached || !hasCachedTracks
+            if (shouldShowSpinner) {
+                _isScanning.value = true
+            }
             try {
-                repository.scanDeviceAudioFiles(context)
-                loadQueue(selectedQueueId.value)
+                val result = repository.syncDeviceAudioFiles(
+                    context = context.applicationContext,
+                    forceFullScan = forceFullScan
+                )
+                if (result.succeeded) {
+                    prefs.edit().putBoolean(KEY_INITIAL_SCAN_DONE, true).apply()
+                }
+                if (result.hasChanges || playbackManager.activeQueueList.value.isEmpty()) {
+                    loadQueue(selectedQueueId.value, resetPosition = false)
+                }
             } catch (e: Exception) {
                 Log.e("MusicViewModel", "Error scanning device music: ${e.message}")
             } finally {
-                _isScanning.value = false
+                if (shouldShowSpinner) {
+                    _isScanning.value = false
+                }
             }
         }
+    }
+
+    companion object {
+        private const val KEY_INITIAL_SCAN_DONE = "initial_library_scan_completed"
     }
 
     override fun onCleared() {

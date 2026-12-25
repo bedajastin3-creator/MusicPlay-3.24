@@ -45,6 +45,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -383,10 +384,9 @@ fun MusicMainScreen(
     onStartAppUpdate: () -> Unit = {},
     onDismissAppUpdate: (Int) -> Unit = {},
     onCompleteAppUpdate: () -> Unit = {},
-    showRatingDialog: Boolean = false,
-    onEvaluateRatingPrompt: (isPlaying: Boolean, hasActiveOverlay: Boolean, hasActiveUpdateDialog: Boolean) -> Unit = { _, _, _ -> },
-    onSubmitRatingReview: (rating: Int, comment: String) -> Unit = { _, _ -> },
-    onDismissRatingDialog: () -> Unit = {}
+    onRecordListeningSession: () -> Unit = {},
+    onEvaluateAutoReview: (isPlaying: Boolean, hasActiveOverlay: Boolean, hasActiveUpdateFlow: Boolean) -> Unit = { _, _, _ -> },
+    onRateAppClick: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -409,13 +409,13 @@ fun MusicMainScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
         if (isGranted) {
-            viewModel.scanLocalMusic(context)
+            viewModel.ensureLibrarySynced(context)
         }
     }
 
     LaunchedEffect(Unit) {
         if (ContextCompat.checkSelfPermission(context, permissionToRequest) == PackageManager.PERMISSION_GRANTED) {
-            viewModel.scanLocalMusic(context)
+            viewModel.ensureLibrarySynced(context)
         } else {
             permissionLauncher.launch(permissionToRequest)
         }
@@ -499,7 +499,6 @@ fun MusicMainScreen(
         trackForTagEdit != null ||
         trackForDeleteConfirm != null ||
         playlistForTracks != null ||
-        showRatingDialog ||
         (inAppUpdateState is InAppUpdateState.UpdateAvailable)
 
     val hasOtherOverlayOpen = showLanguageDialog ||
@@ -511,12 +510,19 @@ fun MusicMainScreen(
         trackForTagEdit != null ||
         trackForDeleteConfirm != null ||
         playlistForTracks != null
-    val hasActiveUpdateDialog = inAppUpdateState is InAppUpdateState.UpdateAvailable
+    val hasActiveUpdateDialog = inAppUpdateState !is InAppUpdateState.Idle
+
+    LaunchedEffect(isPlaying) {
+        if (isPlaying) {
+            kotlinx.coroutines.delay(5_000L)
+            onRecordListeningSession()
+        }
+    }
 
     LaunchedEffect(isPlaying, hasOtherOverlayOpen, hasActiveUpdateDialog) {
         if (!isPlaying && !hasOtherOverlayOpen && !hasActiveUpdateDialog) {
             kotlinx.coroutines.delay(4_000L)
-            onEvaluateRatingPrompt(false, false, false)
+            onEvaluateAutoReview(false, false, false)
         }
     }
 
@@ -601,7 +607,7 @@ fun MusicMainScreen(
                         IconButton(
                             onClick = {
                                 if (ContextCompat.checkSelfPermission(context, permissionToRequest) == PackageManager.PERMISSION_GRANTED) {
-                                    viewModel.scanLocalMusic(context)
+                                    viewModel.scanLocalMusic(context, forceFullScan = true)
                                 } else {
                                     permissionLauncher.launch(permissionToRequest)
                                 }
@@ -759,18 +765,37 @@ fun MusicMainScreen(
             }
         },
         bottomBar = {
-            // Interactive Bottom mini player (Musicolet style!)
-            if (currentPlayingTrack != null) {
-                Surface(
-                    onClick = { showFullPlayer = true },
-                    tonalElevation = 8.dp,
-                    color = SpacePlayerBg,
-                    modifier = Modifier
-                        .navigationBarsPadding()
-                        .fillMaxWidth()
-                        .height(68.dp)
-                ) {
-                    Column(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+            ) {
+                when (inAppUpdateState) {
+                    is InAppUpdateState.Downloading -> {
+                        InAppUpdateDownloadingBanner(
+                            bytesDownloaded = inAppUpdateState.bytesDownloaded,
+                            totalBytesToDownload = inAppUpdateState.totalBytesToDownload
+                        )
+                    }
+                    is InAppUpdateState.Downloaded -> {
+                        InAppUpdateDownloadedBanner(
+                            onCompleteUpdate = onCompleteAppUpdate
+                        )
+                    }
+                    else -> Unit
+                }
+
+                // Interactive Bottom mini player (Musicolet style!)
+                if (currentPlayingTrack != null) {
+                    Surface(
+                        onClick = { showFullPlayer = true },
+                        tonalElevation = 8.dp,
+                        color = SpacePlayerBg,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(68.dp)
+                    ) {
+                        Column(modifier = Modifier.fillMaxSize()) {
                         // Progress bar running along the top of mini-player
                         LinearProgressIndicator(
                             progress = { playbackProgress },
@@ -857,6 +882,7 @@ fun MusicMainScreen(
                 }
             }
         }
+        }
     ) { paddingValues ->
         CompositionLocalProvider(LocalIsAdOccludedByOverlay provides isMainContentOccluded) {
             Column(
@@ -882,7 +908,7 @@ fun MusicMainScreen(
                         EmptyMusicStateCard(
                             onScanClick = {
                                 if (ContextCompat.checkSelfPermission(context, permissionToRequest) == PackageManager.PERMISSION_GRANTED) {
-                                    viewModel.scanLocalMusic(context)
+                                    viewModel.scanLocalMusic(context, forceFullScan = true)
                                 } else {
                                     permissionLauncher.launch(permissionToRequest)
                                 }
@@ -933,7 +959,8 @@ fun MusicMainScreen(
                                 onDeleteClick = { viewModel.deletePlaylist(it) },
                                 onPlayTrack = { track, list ->
                                     viewModel.playbackManager.playTrack(track, list, list.indexOf(track))
-                                }
+                                },
+                                onRateAppClick = onRateAppClick
                             )
                         }
                     }
@@ -1136,7 +1163,6 @@ fun MusicMainScreen(
             showAddPlaylistDialog ||
             trackForTagEdit != null ||
             trackForDeleteConfirm != null ||
-            showRatingDialog ||
             (inAppUpdateState is InAppUpdateState.UpdateAvailable)
         PlaylistDetailDialog(
             playlist = playlistForTracks!!,
@@ -1166,20 +1192,6 @@ fun MusicMainScreen(
             updateState = inAppUpdateState,
             onUpdateClicked = onStartAppUpdate,
             onDismissClicked = onDismissAppUpdate
-        )
-    }
-
-    if (inAppUpdateState is InAppUpdateState.Downloaded) {
-        InAppUpdateDownloadedBanner(
-            onCompleteUpdate = onCompleteAppUpdate,
-            modifier = Modifier.padding(16.dp)
-        )
-    }
-
-    if (showRatingDialog) {
-        RatingRequestDialog(
-            onSubmitReview = onSubmitRatingReview,
-            onDismiss = onDismissRatingDialog
         )
     }
 }
@@ -1845,7 +1857,7 @@ fun InAppUpdatePromptDialog(
                     modifier = Modifier.padding(vertical = 4.dp)
                 ) {
                     Text(
-                        text = "Google Play • v${updateState.availableVersionCode}",
+                        text = stringResource(R.string.update_build_label, updateState.availableVersionCode),
                         style = MaterialTheme.typography.labelSmall,
                         color = TealPrimary,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -1957,6 +1969,81 @@ fun InAppUpdateDownloadedBanner(
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
                     color = OnTeal
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun InAppUpdateDownloadingBanner(
+    bytesDownloaded: Long,
+    totalBytesToDownload: Long,
+    modifier: Modifier = Modifier
+) {
+    val progress = if (totalBytesToDownload > 0L) {
+        (bytesDownloaded.toFloat() / totalBytesToDownload.toFloat()).coerceIn(0f, 1f)
+    } else {
+        null
+    }
+    val progressPercent = progress?.let { (it * 100).toInt() }
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .testTag("in_app_update_downloading_banner"),
+        shape = RoundedCornerShape(16.dp),
+        color = SpaceCardBg,
+        border = BorderStroke(1.dp, TealPrimary.copy(alpha = 0.6f)),
+        shadowElevation = 8.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Download,
+                    contentDescription = null,
+                    tint = TealPrimary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = if (progressPercent != null) {
+                        stringResource(R.string.update_downloading_progress, progressPercent)
+                    } else {
+                        stringResource(R.string.update_downloading)
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextLight
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            if (progress != null) {
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                    color = TealPrimary,
+                    trackColor = SpaceDarkBg
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                    color = TealPrimary,
+                    trackColor = SpaceDarkBg
                 )
             }
         }
@@ -2416,7 +2503,8 @@ fun AlbumGridScreen(
             itemCount = albumList.size,
             adUnitId = NATIVE_AD_UNIT_2,
             cadence = 3,
-            maxSlots = 20
+            maxSlots = 20,
+            deferInitialLoad = true
         )
 
         val gridItems = remember(albumList) {
@@ -2555,7 +2643,8 @@ fun ArtistGridScreen(
             itemCount = artistList.size,
             adUnitId = NATIVE_AD_UNIT_3,
             cadence = 3,
-            maxSlots = 20
+            maxSlots = 20,
+            deferInitialLoad = true
         )
 
         val gridItems = remember(artistList) {
@@ -2658,7 +2747,8 @@ fun PlaylistsScreen(
     onCreateClick: () -> Unit,
     onPlaylistSelect: (Playlist) -> Unit,
     onDeleteClick: (Playlist) -> Unit,
-    onPlayTrack: (MusicTrack, List<MusicTrack>) -> Unit
+    onPlayTrack: (MusicTrack, List<MusicTrack>) -> Unit,
+    onRateAppClick: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val strings = LocalAppStrings.current
@@ -2824,9 +2914,13 @@ fun PlaylistsScreen(
             }
         }
 
-        // AFTER PLAYLISTS: Professional Share App card, Recommended JobsReport app, Join WhatsApp Channel & Native Ad
-        item(key = "playlists_share_card") {
+        // AFTER PLAYLISTS: Rate MusicPlay (Official Google Play In-App Review), Share App card, Recommended JobsReport app, Join WhatsApp Channel & Native Ad
+        item(key = "playlists_rate_card") {
             Spacer(modifier = Modifier.height(8.dp))
+            RateMusicPlayCard(onRateClick = onRateAppClick)
+        }
+
+        item(key = "playlists_share_card") {
             ShareAppCard()
         }
 

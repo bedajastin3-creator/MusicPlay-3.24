@@ -8,21 +8,10 @@
     <string name="jobs_report_tagline">Career &amp; Jobs Finder • Free</string>
     <string name="jobs_report_description">Hire, find various Jobs opportunities for free via JobsReport App</string>
     <string name="install_button">Install</string>
-    <string name="rating_dialog_title">We Know How Much You Enjoy MusicPlay! 🎵</string>
-    <string name="rating_dialog_message">Thank you for making MusicPlay part of your daily music experience. We hope you are enjoying your favourite music with us!\n\nYour feedback means a lot to us. Please take a moment to rate MusicPlay and share your experience.</string>
-    <string name="rating_comment_title">Share Your Experience</string>
-    <string name="rating_comment_placeholder">Tell us what you love about MusicPlay...</string>
-    <string name="rating_submit_button">SUBMIT REVIEW</string>
-    <string name="rating_maybe_later">Maybe Later</string>
-    <string name="rating_validation_error">Please tap a star to select your rating (1–5).</string>
-    <string name="rating_star_content_desc">%1$d of 5 stars</string>
-    <string name="rating_label_1">Needs Work</string>
-    <string name="rating_label_2">Fair</string>
-    <string name="rating_label_3">Good</string>
-    <string name="rating_label_4">Great</string>
-    <string name="rating_label_5">Love It!</string>
-    <string name="rating_opening_play_store">Opening Google Play so you can complete and submit your review.</string>
-    <string name="rating_comment_copied_play_store">Comment copied! Opening Google Play so you can paste and submit your review.</string>
-    <string name="rating_play_store_error">Unable to open Google Play Store right now.</string>
-    <string name="rating_logo_content_desc">MusicPlay</string>
+    <string name="rate_app_title">Rate MusicPlay</string>
+    <string name="rate_app_subtitle">Share your honest rating and review on Google Play</string>
+    <string name="rate_app_button">Rate on Google Play</string>
+    <string name="update_downloading">Downloading update…</string>
+    <string name="update_downloading_progress">Downloading update… %1$d%%</string>
+    <string name="update_build_label">Google Play • Build %1$d</string>
 </resources>

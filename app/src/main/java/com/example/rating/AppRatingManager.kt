@@ -1,97 +1,109 @@
 package com.example.rating
 
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
 import android.util.Log
-import android.widget.Toast
-import com.example.R
+import com.google.android.play.core.review.ReviewException
 import com.google.android.play.core.review.ReviewManagerFactory
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Policy thresholds controlling when the rating request popup may appear automatically.
- * Designed to avoid interrupting listening sessions and to respect Google Play In-App Review quotas.
+ * Eligibility thresholds for automatic Google Play In-App Review requests.
+ * Per Google Play policy, requests happen only after sufficient app usage and
+ * avoid interrupting active playback or repeatedly prompting the same user.
  */
-data class RatingPromptConfig(
-    val minSessionsBeforePrompt: Int = 3,
-    val minDaysSinceFirstLaunch: Long = 3L,
-    val firstDismissCooldownDays: Long = 14L,
-    val secondDismissCooldownDays: Long = 30L,
-    val repeatDismissCooldownDays: Long = 60L,
-    val postReviewCooldownDays: Long = 90L
+data class ReviewPromptConfig(
+    val minListeningSessions: Int = 10,
+    val minDaysSinceFirstLaunch: Long = 7L,
+    val minSessionGapMinutes: Long = 30L,
+    val autoRequestCooldownDays: Long = 90L
 )
 
 /**
- * Outcome of submitting a user's rating and optional comment to the official Google Play flow.
+ * Result of initiating a review flow. Completion of Google's API flow never implies
+ * that a user saw the dialog or submitted/published a review.
  */
-enum class RatingSubmissionOutcome {
-    INVALID_RATING,
-    LAUNCHED_IN_APP_REVIEW,
-    OPENED_PLAY_STORE_WITH_COMMENT,
-    OPENED_PLAY_STORE_FALLBACK
+enum class ReviewTriggerResult {
+    SKIPPED_NOT_ELIGIBLE,
+    SKIPPED_IN_FLIGHT,
+    SKIPPED_LIFECYCLE_INVALID,
+    FLOW_COMPLETED,
+    FAILED_SILENT,
+    OPENED_PLAY_STORE_FALLBACK,
+    FAILED_FALLBACK_UNAVAILABLE
 }
 
 /**
- * Abstraction over the Google Play In-App Review API and Play Store listing intent
- * so prompt logic can be tested cleanly on the JVM with Robolectric.
+ * Thin wrapper around Google's official Play In-App Review API and the Play Store listing
+ * fallback (manual trigger only), allowing deterministic unit testing of eligibility and
+ * error-handling logic without using FakeReviewManager as proof of Play submissions.
  */
-interface PlayReviewLauncher {
-    fun launchInAppReview(activity: Activity, onFallbackToStore: () -> Unit)
-    fun openPlayStoreListing(context: Context, commentToCopy: String?): Boolean
+interface OfficialPlayReviewClient {
+    fun launchOfficialReviewFlow(
+        activity: Activity,
+        onComplete: (succeeded: Boolean, errorCode: Int?, errorMessage: String?) -> Unit
+    )
+
+    fun openPlayStoreListing(context: Context): Boolean
 }
 
-class DefaultPlayReviewLauncher(
+class DefaultOfficialPlayReviewClient(
     private val packageId: String = MUSIC_PLAY_PACKAGE_ID
-) : PlayReviewLauncher {
+) : OfficialPlayReviewClient {
 
-    override fun launchInAppReview(activity: Activity, onFallbackToStore: () -> Unit) {
+    override fun launchOfficialReviewFlow(
+        activity: Activity,
+        onComplete: (succeeded: Boolean, errorCode: Int?, errorMessage: String?) -> Unit
+    ) {
+        if (activity.isFinishing || activity.isDestroyed) {
+            onComplete(false, null, "Host activity is finishing or destroyed.")
+            return
+        }
+
         try {
             val reviewManager = ReviewManagerFactory.create(activity.applicationContext)
-            reviewManager.requestReviewFlow().addOnCompleteListener { requestTask ->
-                if (requestTask.isSuccessful) {
-                    val reviewInfo = requestTask.result
-                    if (!activity.isFinishing && !activity.isDestroyed) {
-                        reviewManager.launchReviewFlow(activity, reviewInfo)
-                            .addOnCompleteListener {
-                                // Per Google Play In-App Review guidelines, the API does not report
-                                // whether a user submitted or saw the dialog. Never claim publication.
-                                Log.d(TAG, "Google Play In-App Review flow completed.")
-                            }
-                    } else {
-                        Log.d(TAG, "Skipping In-App Review launch because host activity is finishing.")
+            val request = reviewManager.requestReviewFlow()
+            request.addOnCompleteListener { task ->
+                if (task.isSuccessful) {
+                    val reviewInfo = task.result
+                    if (activity.isFinishing || activity.isDestroyed) {
+                        onComplete(false, null, "Host activity ended before launchReviewFlow.")
+                        return@addOnCompleteListener
+                    }
+                    try {
+                        val flow = reviewManager.launchReviewFlow(activity, reviewInfo)
+                        flow.addOnCompleteListener {
+                            // Per Google Play In-App Review documentation: the API does not
+                            // indicate whether the user reviewed or even whether the dialog
+                            // was shown. Simply return control to normal app flow.
+                            Log.d(TAG, "Google Play In-App Review flow finished.")
+                            onComplete(true, null, null)
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "launchReviewFlow failed: ${e.message}")
+                        onComplete(false, null, e.message)
                     }
                 } else {
+                    val exception = task.exception
+                    val errorCode = (exception as? ReviewException)?.errorCode
                     Log.w(
                         TAG,
-                        "Google Play In-App Review request failed: ${requestTask.exception?.message}"
+                        "requestReviewFlow failed (errorCode=$errorCode): ${exception?.message}"
                     )
-                    onFallbackToStore()
+                    onComplete(false, errorCode, exception?.message)
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Unable to start Google Play In-App Review flow: ${e.message}")
-            onFallbackToStore()
+            Log.w(TAG, "Unable to initialize Play In-App ReviewManager: ${e.message}")
+            onComplete(false, null, e.message)
         }
     }
 
-    override fun openPlayStoreListing(context: Context, commentToCopy: String?): Boolean {
-        if (!commentToCopy.isNullOrBlank()) {
-            try {
-                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                val clip = ClipData.newPlainText("MusicPlay Review", commentToCopy)
-                clipboard?.setPrimaryClip(clip)
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to copy review comment to clipboard: ${e.message}")
-            }
-        }
-
+    override fun openPlayStoreListing(context: Context): Boolean {
+        val appContext = context.applicationContext
         val marketIntent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$packageId")).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             setPackage("com.android.vending")
@@ -104,11 +116,11 @@ class DefaultPlayReviewLauncher(
         }
 
         return try {
-            context.startActivity(marketIntent)
+            appContext.startActivity(marketIntent)
             true
         } catch (_: Exception) {
             try {
-                context.startActivity(webIntent)
+                appContext.startActivity(webIntent)
                 true
             } catch (e: Exception) {
                 Log.w(TAG, "Unable to open Google Play Store listing: ${e.message}")
@@ -124,13 +136,13 @@ class DefaultPlayReviewLauncher(
 }
 
 /**
- * Coordinates when to display the MusicPlay rating request popup, persists dismissal and
- * review cooldowns, and routes submissions through Google Play's official review flows.
+ * Manages official Google Play In-App Review eligibility, cooldown persistence, lifecycle safety,
+ * and manual Play Store fallback without any custom pre-dialog or clipboard copying.
  */
 class AppRatingManager(
     context: Context,
-    private val config: RatingPromptConfig = RatingPromptConfig(),
-    private val reviewLauncher: PlayReviewLauncher = DefaultPlayReviewLauncher(),
+    private val config: ReviewPromptConfig = ReviewPromptConfig(),
+    private val reviewClient: OfficialPlayReviewClient = DefaultOfficialPlayReviewClient(),
     private val timeProvider: () -> Long = { System.currentTimeMillis() },
     private val prefs: SharedPreferences = context.applicationContext.getSharedPreferences(
         PREFS_NAME,
@@ -138,162 +150,174 @@ class AppRatingManager(
     )
 ) {
     private val appContext = context.applicationContext
-
-    private val _shouldShowRatingDialog = MutableStateFlow(false)
-    val shouldShowRatingDialog: StateFlow<Boolean> = _shouldShowRatingDialog.asStateFlow()
-
-    private var promptShownThisSession = false
+    private val isRequestInFlight = AtomicBoolean(false)
+    private var autoAttemptedThisLaunch = false
 
     /**
-     * Records a cold app launch so the rating popup only appears after users have had
-     * a reasonable opportunity to enjoy MusicPlay.
+     * Records the first app launch timestamp (if unset) and resets per-launch auto-request guard.
      */
     fun recordAppLaunch() {
         val now = timeProvider()
+        if (prefs.getLong(KEY_FIRST_LAUNCH_AT_MS, 0L) <= 0L) {
+            prefs.edit().putLong(KEY_FIRST_LAUNCH_AT_MS, now).apply()
+        }
+        autoAttemptedThisLaunch = false
+    }
+
+    /**
+     * Records a meaningful listening session when the user actually plays music.
+     * Debounced by [ReviewPromptConfig.minSessionGapMinutes] so rapid pause/play taps
+     * do not inflate the session count.
+     */
+    fun recordListeningSession(): Boolean {
+        val now = timeProvider()
         val firstLaunch = prefs.getLong(KEY_FIRST_LAUNCH_AT_MS, 0L)
-        val sessions = prefs.getInt(KEY_SESSION_COUNT, 0) + 1
+        val lastSessionAt = prefs.getLong(KEY_LAST_SESSION_RECORDED_AT_MS, 0L)
+        val minGapMs = config.minSessionGapMinutes * MILLIS_PER_MINUTE
+
+        if (lastSessionAt > 0L && (now - lastSessionAt) < minGapMs) {
+            if (firstLaunch <= 0L) {
+                prefs.edit().putLong(KEY_FIRST_LAUNCH_AT_MS, now).apply()
+            }
+            return false
+        }
+
+        val updatedSessions = prefs.getInt(KEY_LISTENING_SESSIONS, 0) + 1
         prefs.edit().apply {
             if (firstLaunch <= 0L) {
                 putLong(KEY_FIRST_LAUNCH_AT_MS, now)
             }
-            putInt(KEY_SESSION_COUNT, sessions)
+            putInt(KEY_LISTENING_SESSIONS, updatedSessions)
+            putLong(KEY_LAST_SESSION_RECORDED_AT_MS, now)
             apply()
         }
-        promptShownThisSession = false
-    }
-
-    /**
-     * Evaluates whether the rating request popup should be shown automatically.
-     * Never interrupts active playback or overlaps another modal/update prompt.
-     */
-    fun evaluateAutoPrompt(
-        isPlaying: Boolean,
-        hasActiveOverlay: Boolean,
-        hasActiveUpdateDialog: Boolean
-    ): Boolean {
-        if (_shouldShowRatingDialog.value) return true
-        if (promptShownThisSession || isPlaying || hasActiveOverlay || hasActiveUpdateDialog) {
-            return false
-        }
-        if (!isEligibleNow()) {
-            return false
-        }
-        promptShownThisSession = true
-        prefs.edit().putLong(KEY_LAST_PROMPT_SHOWN_AT_MS, timeProvider()).apply()
-        _shouldShowRatingDialog.value = true
         return true
     }
 
     /**
-     * Checks persisted session count, app age, dismissal cooldown, and post-review cooldown.
+     * Evaluates whether MusicPlay may automatically request Google's official review dialog.
+     * Requires at least [ReviewPromptConfig.minDaysSinceFirstLaunch] days,
+     * [ReviewPromptConfig.minListeningSessions] listening sessions, and respects cooldown.
      */
-    fun isEligibleNow(): Boolean {
+    fun isEligibleForAutoRequest(): Boolean {
         val now = timeProvider()
         val firstLaunchAt = prefs.getLong(KEY_FIRST_LAUNCH_AT_MS, 0L)
-        val sessionCount = prefs.getInt(KEY_SESSION_COUNT, 0)
+        val listeningSessions = prefs.getInt(KEY_LISTENING_SESSIONS, 0)
 
-        if (firstLaunchAt <= 0L || sessionCount < config.minSessionsBeforePrompt) {
+        if (firstLaunchAt <= 0L || listeningSessions < config.minListeningSessions) {
             return false
         }
-        if (now - firstLaunchAt < config.minDaysSinceFirstLaunch * MILLIS_PER_DAY) {
+        if ((now - firstLaunchAt) < config.minDaysSinceFirstLaunch * MILLIS_PER_DAY) {
             return false
         }
 
-        val lastSubmittedAt = prefs.getLong(KEY_LAST_SUBMITTED_AT_MS, 0L)
-        if (lastSubmittedAt > 0L &&
-            now - lastSubmittedAt < config.postReviewCooldownDays * MILLIS_PER_DAY
+        val lastRequestedAt = prefs.getLong(KEY_LAST_REQUESTED_AT_MS, 0L)
+        if (lastRequestedAt > 0L &&
+            (now - lastRequestedAt) < config.autoRequestCooldownDays * MILLIS_PER_DAY
         ) {
             return false
         }
 
-        val lastDismissedAt = prefs.getLong(KEY_LAST_DISMISSED_AT_MS, 0L)
-        if (lastDismissedAt > 0L) {
-            val dismissCount = prefs.getInt(KEY_DISMISS_COUNT, 1).coerceAtLeast(1)
-            val cooldownDays = when (dismissCount) {
-                1 -> config.firstDismissCooldownDays
-                2 -> config.secondDismissCooldownDays
-                else -> config.repeatDismissCooldownDays
-            }
-            if (now - lastDismissedAt < cooldownDays * MILLIS_PER_DAY) {
-                return false
-            }
-        }
-
         return true
     }
 
     /**
-     * Dismisses the rating popup ("Maybe Later" or back/outside tap) and persists cooldown state.
+     * Launches Google's official In-App Review flow directly from the manual "Rate MusicPlay"
+     * entry. Falls back to opening the official Google Play Store listing ONLY if the review
+     * API cannot be requested or launched. Never copies review text to the clipboard.
      */
-    fun dismissPrompt() {
-        val now = timeProvider()
-        val updatedCount = prefs.getInt(KEY_DISMISS_COUNT, 0) + 1
-        prefs.edit()
-            .putInt(KEY_DISMISS_COUNT, updatedCount)
-            .putLong(KEY_LAST_DISMISSED_AT_MS, now)
-            .apply()
-        _shouldShowRatingDialog.value = false
+    fun requestManualReview(
+        activity: Activity,
+        onResult: (ReviewTriggerResult) -> Unit = {}
+    ) {
+        if (activity.isFinishing || activity.isDestroyed) {
+            onResult(ReviewTriggerResult.SKIPPED_LIFECYCLE_INVALID)
+            return
+        }
+        if (!isRequestInFlight.compareAndSet(false, true)) {
+            onResult(ReviewTriggerResult.SKIPPED_IN_FLIGHT)
+            return
+        }
+
+        reviewClient.launchOfficialReviewFlow(activity) { succeeded, errorCode, _ ->
+            isRequestInFlight.set(false)
+            if (succeeded) {
+                recordRequestTimestamp()
+                onResult(ReviewTriggerResult.FLOW_COMPLETED)
+            } else {
+                Log.w(TAG, "Manual In-App Review failed (errorCode=$errorCode); opening Play Store listing.")
+                val opened = reviewClient.openPlayStoreListing(appContext)
+                if (opened) {
+                    recordRequestTimestamp()
+                    onResult(ReviewTriggerResult.OPENED_PLAY_STORE_FALLBACK)
+                } else {
+                    onResult(ReviewTriggerResult.FAILED_FALLBACK_UNAVAILABLE)
+                }
+            }
+        }
     }
 
     /**
-     * Validates the submitted rating (1..5) and optional comment, then routes the user
-     * to Google Play's official In-App Review flow (when no comment needs transferring)
-     * or copies the written comment and opens MusicPlay's Play Store listing so the user
-     * can complete and publish their review themselves.
+     * Attempts an automatic official Google Play In-App Review request only at a convenient
+     * moment (no active playback interruption, no open modal/overlay, no active update flow).
+     * Errors fail silently without interrupting the user or opening the Play Store.
      */
-    fun submitReview(
+    fun maybeRequestAutoReview(
         activity: Activity,
-        rating: Int,
-        comment: String
-    ): RatingSubmissionOutcome {
-        if (rating !in 1..5) {
-            return RatingSubmissionOutcome.INVALID_RATING
+        isPlaying: Boolean,
+        hasActiveOverlay: Boolean,
+        hasActiveUpdateFlow: Boolean,
+        onResult: (ReviewTriggerResult) -> Unit = {}
+    ) {
+        if (autoAttemptedThisLaunch || isPlaying || hasActiveOverlay || hasActiveUpdateFlow) {
+            onResult(ReviewTriggerResult.SKIPPED_NOT_ELIGIBLE)
+            return
+        }
+        if (!isEligibleForAutoRequest()) {
+            onResult(ReviewTriggerResult.SKIPPED_NOT_ELIGIBLE)
+            return
+        }
+        if (activity.isFinishing || activity.isDestroyed) {
+            onResult(ReviewTriggerResult.SKIPPED_LIFECYCLE_INVALID)
+            return
+        }
+        if (!isRequestInFlight.compareAndSet(false, true)) {
+            onResult(ReviewTriggerResult.SKIPPED_IN_FLIGHT)
+            return
         }
 
-        val trimmedComment = comment.trim()
-        val now = timeProvider()
-        prefs.edit()
-            .putLong(KEY_LAST_SUBMITTED_AT_MS, now)
-            .apply()
-        _shouldShowRatingDialog.value = false
-
-        return if (trimmedComment.isNotEmpty()) {
-            val opened = reviewLauncher.openPlayStoreListing(activity, trimmedComment)
-            val msgRes = if (opened) {
-                R.string.rating_comment_copied_play_store
+        autoAttemptedThisLaunch = true
+        reviewClient.launchOfficialReviewFlow(activity) { succeeded, errorCode, _ ->
+            isRequestInFlight.set(false)
+            if (succeeded) {
+                recordRequestTimestamp()
+                onResult(ReviewTriggerResult.FLOW_COMPLETED)
             } else {
-                R.string.rating_play_store_error
-            }
-            Toast.makeText(appContext, msgRes, Toast.LENGTH_LONG).show()
-            RatingSubmissionOutcome.OPENED_PLAY_STORE_WITH_COMMENT
-        } else {
-            var fallbackTriggered = false
-            reviewLauncher.launchInAppReview(activity) {
-                fallbackTriggered = true
-                val opened = reviewLauncher.openPlayStoreListing(activity, commentToCopy = null)
-                val msgRes = if (opened) {
-                    R.string.rating_opening_play_store
-                } else {
-                    R.string.rating_play_store_error
-                }
-                Toast.makeText(appContext, msgRes, Toast.LENGTH_LONG).show()
-            }
-            if (fallbackTriggered) {
-                RatingSubmissionOutcome.OPENED_PLAY_STORE_FALLBACK
-            } else {
-                RatingSubmissionOutcome.LAUNCHED_IN_APP_REVIEW
+                // Per Google guidelines: do not notify the user or redirect on automatic failure.
+                Log.d(TAG, "Automatic In-App Review did not run (errorCode=$errorCode).")
+                onResult(ReviewTriggerResult.FAILED_SILENT)
             }
         }
     }
 
+    private fun recordRequestTimestamp() {
+        val now = timeProvider()
+        val updatedCount = prefs.getInt(KEY_REQUEST_COUNT, 0) + 1
+        prefs.edit()
+            .putLong(KEY_LAST_REQUESTED_AT_MS, now)
+            .putInt(KEY_REQUEST_COUNT, updatedCount)
+            .apply()
+    }
+
     companion object {
+        private const val TAG = "AppRatingManager"
         const val PREFS_NAME = "musicplay_rating_prompt"
         const val KEY_FIRST_LAUNCH_AT_MS = "first_launch_at_ms"
-        const val KEY_SESSION_COUNT = "session_count"
-        const val KEY_DISMISS_COUNT = "dismiss_count"
-        const val KEY_LAST_DISMISSED_AT_MS = "last_dismissed_at_ms"
-        const val KEY_LAST_SUBMITTED_AT_MS = "last_submitted_at_ms"
-        const val KEY_LAST_PROMPT_SHOWN_AT_MS = "last_prompt_shown_at_ms"
+        const val KEY_LISTENING_SESSIONS = "listening_sessions"
+        const val KEY_LAST_SESSION_RECORDED_AT_MS = "last_session_recorded_at_ms"
+        const val KEY_LAST_REQUESTED_AT_MS = "last_requested_at_ms"
+        const val KEY_REQUEST_COUNT = "request_count"
+        private const val MILLIS_PER_MINUTE = 60L * 1000L
         private const val MILLIS_PER_DAY = 24L * 60L * 60L * 1000L
 
         @Volatile
@@ -301,7 +325,7 @@ class AppRatingManager(
 
         fun getInstance(context: Context): AppRatingManager {
             return instance ?: synchronized(this) {
-                instance ?: AppRatingManager(context).also { instance = it }
+                instance ?: AppRatingManager(context.applicationContext).also { instance = it }
             }
         }
     }

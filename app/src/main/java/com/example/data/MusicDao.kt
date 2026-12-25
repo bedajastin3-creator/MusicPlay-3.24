@@ -24,6 +24,9 @@ interface MusicDao {
     @Delete
     suspend fun deleteTrack(track: MusicTrack)
 
+    @Delete
+    suspend fun deleteTracks(tracks: List<MusicTrack>)
+
     @Query("DELETE FROM music_tracks")
     suspend fun clearAllTracks()
 
