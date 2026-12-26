@@ -1276,7 +1276,7 @@ fun ActiveQueueScreen(
                 itemCount = currentQueueTracks.size,
                 adUnitId = NATIVE_AD_UNIT_4,
                 cadence = 10,
-                deferInitialLoad = true
+                deferInitialLoad = false
             )
             val queueItemsWithAds = remember(currentQueueTracks) {
                 buildSongItemsWithAds(realItems = currentQueueTracks)
@@ -1588,7 +1588,7 @@ fun SongsListScreen(
         itemCount = sortedTracks.size,
         adUnitId = NATIVE_AD_UNIT_1,
         cadence = 10,
-        deferInitialLoad = true
+        deferInitialLoad = false
     )
     val songListItems = remember(sortedTracks) {
         buildSongItemsWithAds(realItems = sortedTracks)
@@ -2504,7 +2504,7 @@ fun AlbumGridScreen(
             adUnitId = NATIVE_AD_UNIT_2,
             cadence = 3,
             maxSlots = 20,
-            deferInitialLoad = true
+            deferInitialLoad = false
         )
 
         val gridItems = remember(albumList) {
@@ -2644,7 +2644,7 @@ fun ArtistGridScreen(
             adUnitId = NATIVE_AD_UNIT_3,
             cadence = 3,
             maxSlots = 20,
-            deferInitialLoad = true
+            deferInitialLoad = false
         )
 
         val gridItems = remember(artistList) {
